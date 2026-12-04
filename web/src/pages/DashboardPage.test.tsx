@@ -719,6 +719,31 @@ describe("Dashboard template highlighting", () => {
     expect(screen.queryByRole("button", { name: /use selected as template/i })).not.toBeInTheDocument();
   });
 
+  it("persists ignoring codec mismatches while retaining other warnings", async () => {
+    const codecOnly = { ...templateFile, path: "/media/Show/Codec.mkv", fileName: "Codec.mkv",
+      codec: "AVC", tracks: templateFile.tracks.map(track => ({ ...track, codec: "Other" })) };
+    const otherDifference = { ...codecOnly, path: "/media/Show/Resolution.mkv", fileName: "Resolution.mkv", resolution: "1280x720" };
+    const overrides = {
+      getStatus: () => Promise.resolve(emptyStatus),
+      getCurrentScanFiles: () => Promise.resolve({ ...emptyScan, files: [templateFile, codecOnly, otherDifference],
+        summary: { total: 3, mkv: 3, mp4: 0, failed: 0, cached: 0 } }),
+      getWebSettings: () => Promise.resolve(settings())
+    };
+    const view = renderDashboard(overrides);
+    const row = await screen.findByRole("row", { name: /Codec\.mkv/i });
+    expect(within(row).getByText("Warning")).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("checkbox", { name: "Ignore codec mismatches" }));
+    expect(within(row).getByText("Scanned")).toBeInTheDocument();
+    expect(within(screen.getByRole("row", { name: /Resolution\.mkv/i })).getByText("Warning")).toBeInTheDocument();
+    expect(localStorage.getItem("mkvo.web.ignoreCodecMismatches")).toBe("true");
+    view.unmount();
+    renderDashboard(overrides);
+    expect(screen.getByRole("checkbox", { name: "Ignore codec mismatches" })).toBeChecked();
+    expect(within(await screen.findByRole("row", { name: /Codec\.mkv/i })).getByText("Scanned")).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("checkbox", { name: "Ignore codec mismatches" }));
+    expect(within(screen.getByRole("row", { name: /Codec\.mkv/i })).getByText("Warning")).toBeInTheDocument();
+  });
+
   it("setting a template does not collapse the selected batch", async () => {
     const user = userEvent.setup();
     const otherFile = {
@@ -779,6 +804,22 @@ describe("Dashboard template highlighting", () => {
     expect(codec).toHaveClass("text-text");
 
     expect(screen.getByText("Ep01.Release")).toHaveClass("text-text");
+  });
+
+  it("ignores internal property track numbers when comparing otherwise matching files", async () => {
+    const other = { ...templateFile, path: "/media/Show/Ep02.mkv", fileName: "Ep02.mkv",
+      tracks: templateFile.tracks.map(track => ({ ...track, trackNumber: track.trackNumber + 1 })) };
+    renderDashboard({
+      getStatus: () => Promise.resolve(emptyStatus),
+      getCurrentScanFiles: () => Promise.resolve({ ...emptyScan, files: [templateFile, other],
+        summary: { total: 2, mkv: 2, mp4: 0, failed: 0, cached: 0 } }),
+      getWebSettings: () => Promise.resolve(settings())
+    });
+    const row = await screen.findByRole("row", { name: /Ep02\.mkv/i });
+    expect(within(row).getByText("Scanned")).toBeInTheDocument();
+    await userEvent.setup().click(within(row).getByText("Ep02.mkv"));
+    expect(screen.queryByRole("heading", { name: "Differs from template" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Track Info" })).not.toHaveClass("text-warning");
   });
 
   it("identifies extra tracks by the mkvmerge ID shown in Track Info", async () => {

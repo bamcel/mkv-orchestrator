@@ -80,7 +80,7 @@ export function ReorderTracksPage() {
 
   function buildRequest(plan?: MuxPreviewResponse): MuxPreviewRequest {
     return {
-      files, selectedPaths: selectedMkvPaths,
+      subtitleSourceFont: "", files, selectedPaths: selectedMkvPaths,
       removeUnwantedAudioLanguages: false, keepAudioLanguages: "", removeUnwantedSubtitleLanguages: false, keepSubtitleLanguages: "", removeUnwantedTrackIds: false, removeTrackIdsText: "",
       preserveChapters: true, preserveAttachments: true, preserveOriginal: false, remuxOutputSuffix: ".remuxed",
       reorderTracks: true, reorderTemplatePath: templatePath, reorderTemplateTrackIds: order,
@@ -112,7 +112,7 @@ export function ReorderTracksPage() {
             <h2 className="text-base font-semibold">Reorder Options</h2>
             <label className="block text-sm font-semibold" htmlFor="reorder-template">Template file</label>
             <select id="reorder-template" className="h-9 w-full rounded-md border border-border bg-input px-2 text-sm" value={templatePath} onChange={(event) => chooseTemplate(event.target.value)}>{mkvFiles.map((file) => <option key={file.path} value={file.path}>{file.fileName}</option>)}</select>
-            <p className="text-xs leading-5 text-muted">Arrange the template below. Every checked file will be matched by track type, language, name, codec, and audio channels.</p>
+            <p className="text-xs leading-5 text-muted">Arrange the template below. Every checked file will be matched by track type, language, codec, and audio channels. Audio and subtitle names must match; video titles may differ by episode.</p>
             <div className="rounded-md border border-border bg-panel p-3 text-xs leading-5 text-muted">The original files are replaced using validated temporary files with automatic rollback. Files that cannot be matched safely are blocked.</div>
           </div></MobileOptions>
           <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-border pt-3" aria-label="Operation actions">
@@ -148,7 +148,7 @@ export function ReorderTracksPage() {
           </section>
         </div>
       </div>
-      {isSummaryExpanded ? <PreviewSummaryModal title="Reorder Tracks Preview Summary" emptyText="Build a preview to see track-order changes." available={previewResult !== null} status={previewResult?.status ?? ""} summary={previewResult?.summary ?? ""} metrics={[{ label: "Files changing", value: new Set(previewResult?.actions.map((action) => action.filePath) ?? []).size, tone: "text-success" }, { label: "No change", value: previewResult?.noChangeFiles.length ?? 0, tone: "text-muted" }]} sections={[{ title: "Planned operations", emptyText: "No track-order changes are needed.", rows: previewResult?.actions.map((action) => ({ key: `${action.filePath}-${action.index}`, title: action.fileName, detail: action.description, tone: "text-success" })) ?? [] }]} onClose={() => setIsSummaryExpanded(false)} /> : null}
+      {isSummaryExpanded ? <PreviewSummaryModal title="Reorder Tracks Preview Summary" emptyText="Build a preview to see track-order changes." available={previewResult !== null} status={previewResult?.status ?? ""} summary={previewResult?.summary ?? ""} metrics={[{ label: "Files changing", value: new Set(previewResult?.actions.map((action) => action.filePath) ?? []).size, tone: "text-success" }, { label: "Skipped / no change", value: previewResult?.noChangeFiles.length ?? 0, tone: "text-muted" }]} sections={[{ title: "Planned operations", emptyText: "No track-order changes are needed.", rows: previewResult?.actions.map((action) => ({ key: `${action.filePath}-${action.index}`, title: action.fileName, detail: action.description, tone: "text-success" })) ?? [] }, { title: "Skipped / no change", emptyText: "No files skipped.", rows: previewResult?.noChangeFiles.map((path) => ({ key: path, title: path.split(/[\\/]/).pop() ?? path, detail: path, tone: "text-muted" })) ?? [] }]} onClose={() => setIsSummaryExpanded(false)} /> : null}
     </div>
   );
 }

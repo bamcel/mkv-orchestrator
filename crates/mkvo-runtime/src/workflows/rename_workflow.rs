@@ -35,23 +35,16 @@ impl MkvoRuntime {
                 )
             });
         }
-        let ordered_episodes = episodes
-            .iter()
-            .filter(|episode| {
-                selected_seasons.is_empty() || selected_seasons.contains(&episode.season)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let ordered_matches = if is_movie {
-            Vec::new()
-        } else {
-            match_by_list_order(&ordered_episodes, files.len())
-        };
         let series_title = if !is_movie && !request.custom_series_title.trim().is_empty() {
             request.custom_series_title.trim()
         } else {
             request.selected_result.name.as_str()
         };
+        let scoped_matches = super::rename_presentation::scoped_episode_matches(
+            &files.iter().map(|file| file.file_name()).collect::<Vec<_>>(),
+            &episodes,
+            &selected_seasons,
+        );
         for (index, file) in files.iter_mut().enumerate() {
             // A film has no episode number to parse out of its name, so
             // requiring one left every movie unmatched and every token empty --
@@ -60,15 +53,8 @@ impl MkvoRuntime {
             // match.
             let matched = if is_movie {
                 episodes.first()
-            } else if mkvo_application::parse_season_episode(&file.file_name()).is_some() {
-                match_episode_for_file(&file.file_name(), &episodes, &selected_seasons)
             } else {
-                ordered_matches
-                    .get(index)
-                    .map(|matched| &matched.episode)
-                    .or_else(|| {
-                        match_episode_for_file(&file.file_name(), &episodes, &selected_seasons)
-                    })
+                scoped_matches[index]
             };
             if let Some(episode) = matched {
                 file.episode = Some(EpisodeIdentity {

@@ -299,6 +299,9 @@ docker exec mkvo mkvo scan /media --json
 
 ## Docker Web Container
 
+For live editing from a shared Unraid checkout, see
+[Shared Unraid development](docs/UNRAID_DEVELOPMENT.md).
+
 The Docker build runs as one container. It serves the React web UI and the Rust API from the same process and installs MKVToolNix plus FFmpeg inside the image.
 
 Build and run:

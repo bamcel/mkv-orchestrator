@@ -156,6 +156,8 @@ pub struct MuxPreviewRequest {
     pub subtitle_track_selections: Vec<SubtitleTrackSelection>,
     #[serde(default)]
     pub subtitle_font_family: String,
+    #[serde(default)]
+    pub subtitle_source_font: String,
     #[serde(default = "default_subtitle_font_size")]
     pub subtitle_font_size: String,
     #[serde(default = "default_subtitle_primary_color")]

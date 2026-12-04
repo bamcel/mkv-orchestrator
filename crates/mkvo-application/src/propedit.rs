@@ -44,9 +44,11 @@ pub enum TextEdit {
     Keep,
     FromFileName,
     FromEpisodeTitle,
+    FromSeasonEpisodeTitle,
     FromTrackMetadata,
     FromTrackChannels,
     FromTrackCodecChannels,
+    FromTrackLanguage,
     Set(String),
     Delete,
 }
@@ -193,8 +195,17 @@ fn build_item(
         {
             let selector = TrackSelector::new(TrackKind::Video, 1)
                 .map_err(|error| ApplicationError::Internal(error.to_string()))?;
+            let video_name = if matches!(request.video_track_name, TextEdit::FromSeasonEpisodeTitle) {
+                let numbers = file.episode.as_ref().and_then(|episode| episode.season.zip(episode.episode))
+                    .or_else(|| crate::parse_season_episode(&file_stem));
+                match numbers {
+                    Some((season, episode)) if !episode_title.is_empty() =>
+                        TextEdit::Set(format!("S{season:02}E{episode:02} - {episode_title}")),
+                    _ => TextEdit::Keep,
+                }
+            } else { request.video_track_name.clone() };
             add_track_name_edit(
-                &request.video_track_name,
+                &video_name,
                 video.name.as_deref(),
                 &file_stem,
                 &episode_title,
@@ -227,6 +238,9 @@ fn build_item(
             continue;
         };
         let resolved_name = match &edit.name {
+            TextEdit::FromTrackLanguage => TextEdit::Set(language_display_name(
+                edit.language.as_deref().or(track.language.as_deref()).unwrap_or("und"),
+            )),
             TextEdit::FromTrackMetadata => {
                 TextEdit::Set(metadata_track_name(track, edit.language.as_deref()))
             }
@@ -349,8 +363,9 @@ fn add_container_edit(
         }
         TextEdit::FromTrackMetadata
         | TextEdit::FromTrackChannels
+        | TextEdit::FromTrackLanguage
         | TextEdit::FromTrackCodecChannels
-        | TextEdit::FromEpisodeTitle => {}
+        | TextEdit::FromSeasonEpisodeTitle | TextEdit::FromEpisodeTitle => {}
         TextEdit::Set(value) if current != Some(value.as_str()) => {
             mutations.push(PropertyMutation::SetContainerTitle {
                 value: value.clone(),
@@ -427,7 +442,7 @@ fn codec_display_name(codec: &str) -> String {
 fn language_display_name(language: &str) -> String {
     let name = match language.trim().to_ascii_lowercase().as_str() {
         "eng" | "en" => "English",
-        "jpn" | "ja" => "Japanese",
+        "jpn" | "ja" | "jp" => "Japanese",
         "spa" | "es" => "Spanish",
         "fra" | "fre" | "fr" => "French",
         "deu" | "ger" | "de" => "German",
@@ -474,8 +489,9 @@ fn add_track_name_edit(
         }
         TextEdit::FromTrackMetadata
         | TextEdit::FromTrackChannels
+        | TextEdit::FromTrackLanguage
         | TextEdit::FromTrackCodecChannels
-        | TextEdit::FromEpisodeTitle => {}
+        | TextEdit::FromSeasonEpisodeTitle | TextEdit::FromEpisodeTitle => {}
         TextEdit::Set(value) if current != Some(value.as_str()) => {
             if value.is_empty() {
                 mutations.push(PropertyMutation::DeleteTrackName { selector });
@@ -624,6 +640,30 @@ mod tests {
     }
 
     #[test]
+    fn auto_language_names_follow_language_codes() {
+        for (language, expected) in [(Some("en"), "English"), (Some("eng"), "English"),
+            (Some("jp"), "Japanese"), (Some("ja"), "Japanese"), (Some("jpn"), "Japanese"),
+            (None, "Undetermined")] {
+            let mut file = media();
+            file.tracks[1].language = language.map(str::to_owned);
+            let plan = PropertyEditPlanner.build_plan(PropertyEditPlanRequest {
+                source_access: BTreeMap::new(), files: vec![file],
+                container_title: TextEdit::Keep, video_track_name: TextEdit::Keep,
+                track_edits: vec![TrackEditIntent {
+                    kind: TrackKind::Audio, ordinal: 1, name: TextEdit::FromTrackLanguage,
+                    language: None, default: None, forced: None,
+                }],
+                authorized_roots: Vec::new(), settings_fingerprint: "settings".to_owned(),
+                tool_fingerprints: BTreeMap::new(), expires_in_seconds: 60,
+                idempotency_key: IdempotencyKey::generate(),
+            }).unwrap();
+            assert!(plan.payload.items[0].mutations.iter().any(|mutation| {
+                matches!(mutation, PropertyMutation::SetTrackName { value, .. } if value == expected)
+            }));
+        }
+    }
+
+    #[test]
     fn metadata_audio_name_uses_codec_language_and_channels_without_brackets() {
         let mut audio = track(1, TrackKind::Audio, None);
         audio.codec = "aac".to_owned();
@@ -682,6 +722,46 @@ mod tests {
         }).collect::<Vec<_>>();
 
         assert_eq!(values, [["Winter Is Coming", "Winter Is Coming"], ["The Kingsroad", "The Kingsroad"]]);
+    }
+
+    #[test]
+    fn resolves_season_episode_video_names_from_metadata_and_filenames() {
+        let mut first = media();
+        first.episode = Some(EpisodeIdentity {
+            series_title: None,
+            season: Some(1),
+            episode: Some(1),
+            absolute_episode: None,
+            episode_title: Some("Winter Is Coming".to_owned()),
+            year: None,
+            is_movie: false,
+        });
+        let mut second = media();
+        second.path = PathBuf::from("Kingdom (2019) - S01E02 - The Kingsroad.mkv");
+        second.fingerprint.path = second.path.clone();
+        let request = PropertyEditPlanRequest {
+            source_access: BTreeMap::new(),
+            files: vec![first, second],
+            container_title: TextEdit::FromEpisodeTitle,
+            video_track_name: TextEdit::FromSeasonEpisodeTitle,
+            track_edits: Vec::new(),
+            authorized_roots: Vec::new(),
+            settings_fingerprint: "settings".to_owned(),
+            tool_fingerprints: BTreeMap::new(),
+            expires_in_seconds: 60,
+            idempotency_key: IdempotencyKey::generate(),
+        };
+
+        let plan = PropertyEditPlanner.build_plan(request).unwrap();
+        let values = plan.payload.items.iter().map(|item| {
+            item.mutations.iter().filter_map(|mutation| match mutation {
+                PropertyMutation::SetContainerTitle { value }
+                | PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+
+        assert_eq!(values, [["Winter Is Coming", "S01E01 - Winter Is Coming"], ["The Kingsroad", "S01E02 - The Kingsroad"]]);
     }
 
     #[test]

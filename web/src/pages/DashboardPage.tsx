@@ -9,11 +9,28 @@ import { SortableColumnHeader, type SortDirection } from "../components/Sortable
 import { useMediaLibrary } from "../state/MediaLibraryContext";
 
 const lastBrowsePathStorageKey = "mkvo.web.lastBrowsePath";
+const ignoreCodecMismatchesStorageKey = "mkvo.web.ignoreCodecMismatches";
 const scanSourcesStorageKey = "mkvo.web.scanSources";
 const ignoredFoldersDraftStorageKey = "mkvo.web.ignoredFoldersDraft";
 type DashboardSortKey = "file" | "reader" | "codec" | "resolution" | "audio" | "subtitles" | "status";
 
 export function DashboardPage() {
+  const [ignoreCodecMismatches, setIgnoreCodecMismatches] = useState(() => {
+    try { return window.localStorage.getItem(ignoreCodecMismatchesStorageKey) === "true"; }
+    catch { return false; }
+  });
+  useEffect(() => {
+    try { window.localStorage.setItem(ignoreCodecMismatchesStorageKey, String(ignoreCodecMismatches)); }
+    catch { /* Comparison still works when browser storage is unavailable. */ }
+  }, [ignoreCodecMismatches]);
+  const [ignoreResolutionMismatches, setIgnoreResolutionMismatches] = useState(() => {
+    try { return localStorage.getItem("mkvo.web.ignoreResolutionMismatches") === "true"; }
+    catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("mkvo.web.ignoreResolutionMismatches", String(ignoreResolutionMismatches)); }
+    catch { /* Comparison works even when browser storage is unavailable. */ }
+  }, [ignoreResolutionMismatches]);
   const queryClient = useQueryClient();
   const status = useQuery({ queryKey: ["status"], queryFn: getStatus });
   const {
@@ -225,16 +242,16 @@ export function DashboardPage() {
     return files.find((file) => file.path === templateFilePath) ?? files[0];
   }, [files, templateFilePath]);
   const warningFileCount = useMemo(
-    () => files.filter((file) => file.path !== templateFile?.path && hasTemplateMismatch(file, templateFile)).length,
-    [files, templateFile]
+    () => files.filter((file) => file.path !== templateFile?.path && hasTemplateMismatch(file, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches)).length,
+    [files, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches]
   );
   const displayedFiles = useMemo(
-    () => sortMediaFiles(files, fileSort.key, fileSort.direction, templateFile),
-    [files, fileSort, templateFile]
+    () => sortMediaFiles(files, fileSort.key, fileSort.direction, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches),
+    [files, fileSort, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches]
   );
   const selectedMismatchMessages = useMemo(
-    () => selectedFile ? getTemplateMismatchMessages(selectedFile, templateFile) : [],
-    [selectedFile, templateFile]
+    () => selectedFile ? getTemplateMismatchMessages(selectedFile, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches) : [],
+    [selectedFile, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches]
   );
   /**
    * Media Info rows, built either way so the panel keeps its shape.
@@ -252,12 +269,12 @@ export function DashboardPage() {
 
     const statusClass = isTemplate(selectedFile)
       ? "text-template"
-      : hasTemplateMismatch(selectedFile, templateFile)
+      : hasTemplateMismatch(selectedFile, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches)
         ? "text-warning"
         : "text-success";
     const statusText = isTemplate(selectedFile)
       ? "Template"
-      : hasTemplateMismatch(selectedFile, templateFile)
+      : hasTemplateMismatch(selectedFile, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches)
         ? "Warning"
         : selectedFile.status;
 
@@ -271,8 +288,8 @@ export function DashboardPage() {
         className: "truncate text-text",
         title: selectedFile.path
       },
-      { label: "Codec", value: selectedFile.codec || "Unknown", className: compareTextClass(selectedFile, (row) => row.codec), title: undefined },
-      { label: "Resolution", value: selectedFile.resolution || "Unknown", className: compareTextClass(selectedFile, (row) => row.resolution), title: undefined },
+      { label: "Codec", value: selectedFile.codec || "Unknown", className: ignoreCodecMismatches ? "text-text" : compareTextClass(selectedFile, (row) => row.codec), title: undefined },
+      { label: "Resolution", value: selectedFile.resolution || "Unknown", className: ignoreResolutionMismatches ? "text-text" : compareTextClass(selectedFile, (row) => row.resolution), title: undefined },
       { label: "Bit Depth", value: selectedFile.bitDepth || "Unknown", className: compareTextClass(selectedFile, (row) => row.bitDepth), title: undefined },
       { label: "HDR", value: selectedFile.hdr || "None", className: compareTextClass(selectedFile, (row) => row.hdr), title: undefined },
       {
@@ -295,7 +312,7 @@ export function DashboardPage() {
       },
       { label: "Status", value: statusText, className: statusClass, title: undefined }
     ];
-  }, [selectedFile, templateFile]);
+  }, [selectedFile, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches]);
 
   const dashboardStatus = actionStatus
     || (isScanning ? `scan executing ${progressText}` : files.length > 0 ? `${files.length} file(s) scanned` : hasSources ? "ready" : "choose a source to scan");
@@ -765,7 +782,7 @@ export function DashboardPage() {
                   <tbody>
                     {displayedFiles.map((file) => {
                       const templateRow = isTemplate(file);
-                      const mismatchRow = !templateRow && hasTemplateMismatch(file, templateFile);
+                      const mismatchRow = !templateRow && hasTemplateMismatch(file, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches);
                       const rowSelected = selectedPaths.some(
                         (path) => normalizeCompareValue(path) === normalizeCompareValue(file.path)
                       );
@@ -817,7 +834,13 @@ export function DashboardPage() {
           <div className="mt-4 grid h-[26vh] min-h-[11.875rem] max-h-[15.625rem] min-w-0 shrink-0 grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-4">
               <section className="flex min-h-0 min-w-0 flex-col rounded-lg border border-border bg-panel p-4">
                 <div className="flex items-center justify-between gap-3">
-                  <h3 className="text-sm font-semibold">Media Info</h3>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <h3 className="text-sm font-semibold">Media Info</h3>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
+                      <input type="checkbox" checked={ignoreResolutionMismatches} onChange={(event) => setIgnoreResolutionMismatches(event.target.checked)} className="accent-accent" />
+                      Ignore resolution mismatches
+                    </label>
+                  </div>
                   {selectedFile ? (
                     <div className="flex items-center gap-2">
                       {isTemplate(selectedFile) ? (
@@ -842,7 +865,13 @@ export function DashboardPage() {
               </section>
 
               <section className="flex min-h-0 min-w-0 flex-col rounded-lg border border-border bg-panel p-4">
-                <h3 className={["text-sm font-semibold", selectedFile && !isTemplate(selectedFile) && normalizeTrackSignature(selectedFile) !== normalizeTrackSignature(templateFile ?? selectedFile) ? "text-warning" : ""].join(" ")}>Track Info</h3>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <h3 className={["text-sm font-semibold", selectedFile && !isTemplate(selectedFile) && normalizeTrackSignature(selectedFile, ignoreCodecMismatches) !== normalizeTrackSignature(templateFile ?? selectedFile, ignoreCodecMismatches) ? "text-warning" : ""].join(" ")}>Track Info</h3>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
+                    <input type="checkbox" checked={ignoreCodecMismatches} onChange={(event) => setIgnoreCodecMismatches(event.target.checked)} className="accent-accent" />
+                    Ignore codec mismatches
+                  </label>
+                </div>
                 <div className="mt-3 min-h-0 flex-1 overflow-auto rounded-md border border-border">
                   <table className="w-full table-fixed border-collapse text-left text-xs">
                     <thead className="sticky top-0 bg-panel text-subtle">
@@ -866,9 +895,9 @@ export function DashboardPage() {
                         </tr>
                       ) : selectedFile.tracks.map((track, index) => (
                         <tr key={`${track.type}-${track.id}-${track.trackNumber}`} className="bg-card">
-                          <td className={["truncate border-b border-border px-2 py-2", trackTextClass(index, (item) => `${item.id}-${item.trackNumber}`)].join(" ")}>{track.id}</td>
+                          <td className={["truncate border-b border-border px-2 py-2", trackTextClass(index, (item) => String(item.id))].join(" ")}>{track.id}</td>
                           <td className={["truncate border-b border-border px-2 py-2 capitalize", trackTextClass(index, (item) => item.type)].join(" ")}>{track.type}</td>
-                          <td className={["truncate border-b border-border px-2 py-2", trackTextClass(index, (item) => item.codec)].join(" ")} title={track.codec}>{track.codec || "Unknown"}</td>
+                          <td className={["truncate border-b border-border px-2 py-2", ignoreCodecMismatches ? "text-text" : trackTextClass(index, (item) => item.codec)].join(" ")} title={track.codec}>{track.codec || "Unknown"}</td>
                           <td className={["truncate border-b border-border px-2 py-2", trackTextClass(index, (item) => item.language)].join(" ")}>{track.language || "und"}</td>
                           {/* A video track's name usually carries the release
                               string, which differs for every file, so it is not
@@ -1018,15 +1047,15 @@ function channelDisplayName(channels: number) {
   return `${channels}.0`;
 }
 
-function sortMediaFiles(files: MediaFileRow[], key: DashboardSortKey, direction: SortDirection, templateFile: MediaFileRow | null) {
+function sortMediaFiles(files: MediaFileRow[], key: DashboardSortKey, direction: SortDirection, templateFile: MediaFileRow | null, ignoreCodecMismatches = false, ignoreResolutionMismatches = false) {
   const multiplier = direction === "asc" ? 1 : -1;
   return files.map((file, index) => ({ file, index })).sort((left, right) => {
-    const compared = dashboardSortValue(left.file, key, templateFile).localeCompare(dashboardSortValue(right.file, key, templateFile), undefined, { numeric: true, sensitivity: "base" });
+    const compared = dashboardSortValue(left.file, key, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches).localeCompare(dashboardSortValue(right.file, key, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches), undefined, { numeric: true, sensitivity: "base" });
     return compared === 0 ? left.index - right.index : compared * multiplier;
   }).map(({ file }) => file);
 }
 
-function dashboardSortValue(file: MediaFileRow, key: DashboardSortKey, templateFile: MediaFileRow | null) {
+function dashboardSortValue(file: MediaFileRow, key: DashboardSortKey, templateFile: MediaFileRow | null, ignoreCodecMismatches = false, ignoreResolutionMismatches = false) {
   if (key === "file") return file.fileName;
   if (key === "reader") return file.reader;
   if (key === "codec") return file.codec || "Unknown";
@@ -1034,7 +1063,7 @@ function dashboardSortValue(file: MediaFileRow, key: DashboardSortKey, templateF
   if (key === "audio") return file.audioSummary || "None";
   if (key === "subtitles") return file.subtitleSummary || "None";
   if (templateFile?.path === file.path) return "Template";
-  return hasTemplateMismatch(file, templateFile) ? "Warning" : file.status;
+  return hasTemplateMismatch(file, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches) ? "Warning" : file.status;
 }
 
 function isPathWithinSource(filePath: string, sourcePath: string) {
@@ -1053,18 +1082,18 @@ function normalizePathForSourceComparison(value: string) {
   return normalized.toLowerCase();
 }
 
-function hasTemplateMismatch(file: MediaFileRow, templateFile: MediaFileRow | null) {
-  return getTemplateMismatchMessages(file, templateFile).length > 0;
+function hasTemplateMismatch(file: MediaFileRow, templateFile: MediaFileRow | null, ignoreCodecMismatches = false, ignoreResolutionMismatches = false) {
+  return getTemplateMismatchMessages(file, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches).length > 0;
 }
 
 type TemplateDifference = { label: string; value: string; templateValue: string };
 
-function getTemplateMismatchMessages(file: MediaFileRow, templateFile: MediaFileRow | null) {
+function getTemplateMismatchMessages(file: MediaFileRow, templateFile: MediaFileRow | null, ignoreCodecMismatches = false, ignoreResolutionMismatches = false) {
   if (!templateFile || file.path === templateFile.path) return [];
 
   const messages: TemplateDifference[] = [];
-  addValueMismatch(messages, "Codec", file.codec, templateFile.codec);
-  addValueMismatch(messages, "Resolution", file.resolution, templateFile.resolution);
+  if (!ignoreCodecMismatches) addValueMismatch(messages, "Codec", file.codec, templateFile.codec);
+  if (!ignoreResolutionMismatches) addValueMismatch(messages, "Resolution", file.resolution, templateFile.resolution);
   addValueMismatch(messages, "Bit depth", file.bitDepth, templateFile.bitDepth);
   addValueMismatch(messages, "Audio summary", file.audioSummary, templateFile.audioSummary);
   addValueMismatch(messages, "Subtitle summary", file.subtitleSummary, templateFile.subtitleSummary);
@@ -1086,9 +1115,8 @@ function getTemplateMismatchMessages(file: MediaFileRow, templateFile: MediaFile
 
     const label = `${track.type.charAt(0).toUpperCase() + track.type.slice(1)} track · ID ${track.id}`;
     addValueMismatch(messages, `Track position ${index + 1} mkvmerge ID`, String(track.id), String(templateTrack.id));
-    addValueMismatch(messages, `${label} property number`, String(track.trackNumber), String(templateTrack.trackNumber));
     addValueMismatch(messages, `${label} type`, track.type, templateTrack.type);
-    addValueMismatch(messages, `${label} codec`, track.codec, templateTrack.codec);
+    if (!ignoreCodecMismatches) addValueMismatch(messages, `${label} codec`, track.codec, templateTrack.codec);
     addValueMismatch(messages, `${label} language`, track.language, templateTrack.language);
     const isVideo = normalizeCompareValue(track.type) === "video" || normalizeCompareValue(templateTrack.type) === "video";
     if (!isVideo) addValueMismatch(messages, `${label} name`, track.name, templateTrack.name);
@@ -1109,15 +1137,14 @@ function formatCompareValue(value: string | null | undefined) {
   return clean || "None";
 }
 
-function normalizeTrackSignature(file: MediaFileRow) {
+function normalizeTrackSignature(file: MediaFileRow, ignoreCodecMismatches = false) {
   return file.tracks
     .map((track) => {
       const isVideo = normalizeCompareValue(track.type) === "video";
       return [
         String(track.id),
-        String(track.trackNumber),
         track.type,
-        track.codec,
+        ignoreCodecMismatches ? "" : track.codec,
         track.language,
         isVideo ? "" : track.name,
         track.default ? "default" : "",

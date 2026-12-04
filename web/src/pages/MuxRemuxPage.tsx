@@ -183,6 +183,7 @@ export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }
 
   function buildRequest(): MuxPreviewRequest {
     return {
+      subtitleSourceFont: "",
       files,
       selectedPaths: convertMp4 ? [...selectedMkvPaths, ...selectedMp4Paths] : selectedMkvPaths,
       removeUnwantedAudioLanguages: removeAudio,

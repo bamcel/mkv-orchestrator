@@ -106,10 +106,19 @@ describe("Track Properties template synchronization", () => {
     expect(screen.getByRole("option", { name: "Custom title" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Custom name" })).toBeInTheDocument();
     const autoChannelOption = channelOptions[0];
+    const languageOptions = screen.getAllByRole("option", { name: "Auto Language" });
+    expect(languageOptions).toHaveLength(2);
+    await userEvent.setup().selectOptions(languageOptions[0].closest("select")!, "__mkvo_language_track_name__");
+    await waitFor(() => {
+      const saved = JSON.parse(window.sessionStorage.getItem("mkvo.web.trackPropertiesConfiguration")!);
+      expect(saved.audioTracks[0].nameFromLanguage).toBe(true);
+      expect(saved.audioTracks[0].nameFromMetadata).toBe(false);
+    });
     await userEvent.setup().selectOptions(autoChannelOption.closest("select")!, "__mkvo_channel_track_name__");
     await waitFor(() => {
       const saved = JSON.parse(window.sessionStorage.getItem("mkvo.web.trackPropertiesConfiguration")!);
       expect(saved.audioTracks[0].nameFromChannels).toBe(true);
+      expect(saved.audioTracks[0].nameFromLanguage).toBe(false);
       expect(saved.audioTracks[0].nameFromMetadata).toBe(false);
     });
     await userEvent.setup().selectOptions(autoChannelOption.closest("select")!, "__mkvo_codec_channel_track_name__");

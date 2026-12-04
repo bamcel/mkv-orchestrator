@@ -110,6 +110,13 @@ impl RenamePlanner {
                 .unwrap_or_else(|| Path::new(""))
                 .join(&new_file_name);
             let mut conflicts = Vec::new();
+            if request.provider.is_some() && file.provider_match.is_none() && file.episode.is_none() {
+                conflicts.push(PlanConflict::blocking(
+                    PlanConflictKind::InvalidSelection,
+                    "No provider episode matched this file. Choose the correct season or special before renaming.",
+                    Some(file.path.clone()),
+                ));
+            }
             let extension_only = if file.extension().is_empty() {
                 String::new()
             } else {

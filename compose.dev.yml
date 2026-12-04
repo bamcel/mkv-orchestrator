@@ -1,0 +1,64 @@
+name: mkvo-workspace
+
+x-dev: &dev
+  image: mkvo-development:local
+  build:
+    context: .
+    dockerfile: Dockerfile.dev
+  init: true
+  restart: unless-stopped
+  working_dir: /workspace
+
+services:
+  backend:
+    <<: *dev
+    command: ["sh", "-c", "chown 99:100 /cargo /workspace/target /config && exec gosu 99:100 python3 docker/dev/watch.py"]
+    environment:
+      CARGO_HOME: /cargo
+      HOME: /config
+      MKVO_CONFIG_DIR: /config
+      MKVO_MEDIA_ROOT: /media
+      MKVO_SOURCE_ROOTS: downloads=/downloads
+      MKVO_BIND: 0.0.0.0:8080
+      MKVO_UI_DIR: /workspace/web/dist
+      MKVO_AUTH_ENABLED: "${MKVO_DEV_AUTH_ENABLED:-false}"
+      MKVO_SECURE_COOKIES: "false"
+    ports:
+      - "${MKVO_DEV_BIND_IP:-192.168.1.100}:${MKVO_DEV_API_PORT:-7980}:8080"
+    volumes:
+      - .:/workspace
+      - cargo-cache:/cargo
+      - rust-target:/workspace/target
+      - ${MKVO_DEV_APPDATA:-/mnt/user/appdata/mkvo-development}/config:/config
+      - ${MKVO_DEV_MEDIA:-/mnt/user/appdata/mkvo-development/media}:/media
+      - ${MKVO_DEV_DOWNLOADS:-/mnt/user/appdata/mkvo-development/downloads}:/downloads
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15m
+      retries: 3
+
+  frontend:
+    <<: *dev
+    working_dir: /workspace/web
+    command: ["sh", "-c", "chown 99:100 /workspace/web/node_modules /workspace/web/dist /npm && exec gosu 99:100 sh -c 'npm ci --cache /npm && npm run dev -- --host 0.0.0.0 --strictPort'"]
+    environment:
+      MKVO_API_PROXY_TARGET: http://backend:8080
+      CHOKIDAR_USEPOLLING: "true"
+      CHOKIDAR_INTERVAL: "500"
+      npm_config_cache: /npm
+    ports:
+      - "${MKVO_DEV_BIND_IP:-192.168.1.100}:${MKVO_DEV_WEB_PORT:-5174}:5173"
+    volumes:
+      - .:/workspace
+      - node-modules:/workspace/web/node_modules
+      - web-dist:/workspace/web/dist
+      - npm-cache:/npm
+
+volumes:
+  cargo-cache:
+  rust-target:
+  node-modules:
+  web-dist:
+  npm-cache:

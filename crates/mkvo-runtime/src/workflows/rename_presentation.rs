@@ -72,18 +72,59 @@ pub(super) fn match_episode_for_file<'a>(
         .find(|episode| episode.id == absolute.episode.id)
 }
 
+/// Files arrive in natural filename order. Reserve automatic matches before
+/// assigning unmatched files to the remaining episodes in the selected scope.
+pub(super) fn scoped_episode_matches<'a>(
+    names: &[String],
+    episodes: &'a [EpisodeMetadata],
+    seasons: &BTreeSet<u32>,
+) -> Vec<Option<&'a EpisodeMetadata>> {
+    let mut matches = names.iter()
+        .map(|name| match_episode_for_file(name, episodes, seasons))
+        .collect::<Vec<_>>();
+    let used = matches.iter().flatten().map(|episode| (episode.season, episode.episode))
+        .collect::<BTreeSet<_>>();
+    let mut remaining = episodes.iter()
+        .filter(|episode| (if seasons.is_empty() { episode.season > 0 } else { seasons.contains(&episode.season) })
+            && !used.contains(&(episode.season, episode.episode)))
+        .collect::<Vec<_>>();
+    remaining.sort_by_key(|episode| (episode.season, episode.episode));
+    remaining.dedup_by_key(|episode| (episode.season, episode.episode));
+    let mut remaining = remaining.into_iter();
+    for matched in &mut matches {
+        if matched.is_none() {
+            *matched = remaining.next();
+        }
+    }
+    matches
+}
+
 /// Extract an episode number for rename matching.
 ///
 /// The shared parser intentionally requires an episode marker or numeric
 /// bracket. Rename additionally accepts the common release form `Title - 55`,
-/// but only when the final stem component is entirely numeric. Keeping this
+/// including bracketed release tags after the episode number. Keeping this
 /// rule here avoids making library audits mistake unrelated numbers for episode
 /// identities.
 pub(super) fn rename_episode_number(file_name: &str) -> Option<u32> {
     parse_episode_number(file_name).or_else(|| {
         let stem = Path::new(file_name).file_stem()?.to_string_lossy();
-        let (_, suffix) = stem.rsplit_once(" - ")?;
-        let suffix = suffix.trim();
+        let suffix = stem.split(" - ").skip(1).find_map(|part| {
+            let part = part.trim();
+            let end = part.find(|character: char| !character.is_ascii_digit()).unwrap_or(part.len());
+            let number = &part[..end];
+            let tail = part[end..].trim();
+            (!number.is_empty() && (tail.is_empty() || tail.starts_with('[')))
+                .then_some(number)
+        }).or_else(|| {
+            // Fansub releases also use "Series 01 [quality] [checksum]".
+            // Read the final token before the first trailing metadata block,
+            // while ignoring a leading release-group block.
+            let title = if stem.starts_with('[') { stem.split_once(']')?.1.trim() } else { &stem };
+            let title = title.split('[').next()?.trim();
+            let token = title.split_whitespace().last()?;
+            token.bytes().all(|byte| byte.is_ascii_digit()).then_some(token)
+        })?;
         (!suffix.is_empty()
             && suffix.len() <= 4
             && suffix.bytes().all(|byte| byte.is_ascii_digit()))
@@ -222,6 +263,34 @@ mod tests {
     }
 
     #[test]
+    fn generic_fallback_uses_provider_order_without_an_exact_file_count() {
+        let episodes = vec![episode(0, 1, "Special"), episode(1, 2, "Second"), episode(1, 1, "First"), episode(2, 1, "Third")];
+        let names = ["Unknown A.mkv", "Unknown B.mkv"].map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::new());
+        assert_eq!(matches.iter().map(|matched| matched.map(|e| (e.season, e.episode))).collect::<Vec<_>>(),
+            vec![Some((1, 1)), Some((1, 2))]);
+    }
+
+    #[test]
+    fn specials_fall_back_to_selected_season_order_without_an_exact_count() {
+        let episodes = vec![episode(1, 1, "Regular"), episode(0, 3, "Third"),
+            episode(0, 1, "First"), episode(0, 2, "Second"), episode(0, 4, "Fourth")];
+        let names = ["Special A.mkv", "Special B.mkv", "Special C.mkv"].map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::from([0]));
+        assert_eq!(matches.iter().map(|matched| matched.map(|e| (e.season, e.episode))).collect::<Vec<_>>(),
+            vec![Some((0, 1)), Some((0, 2)), Some((0, 3))]);
+    }
+
+    #[test]
+    fn ordered_fallback_reserves_automatic_matches_and_stays_in_scope() {
+        let episodes = vec![episode(0, 1, "First"), episode(0, 2, "Second"), episode(1, 1, "Regular")];
+        let names = ["Special A.mkv", "Series S00E01.mkv", "Special B.mkv"].map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::from([0]));
+        assert_eq!(matches.iter().map(|matched| matched.map(|e| (e.season, e.episode))).collect::<Vec<_>>(),
+            vec![Some((0, 2)), Some((0, 1)), None]);
+    }
+
+    #[test]
     fn multi_season_filename_matches_its_encoded_season() {
         let episodes = vec![episode(1, 1, "Pilot"), episode(6, 1, "Essential")];
         let matched = match_episode_for_file(
@@ -291,8 +360,11 @@ mod tests {
             rename_episode_number("[Anime Time] My Hero Academia - 55.mkv"),
             Some(55)
         );
+        assert_eq!(rename_episode_number("[sam] Ascendance of a Bookworm - 01 [BD 1080p FLAC] [BD4D712C] - SE.mkv"), Some(1));
         assert_eq!(rename_episode_number("Example Show - 20240.mkv"), None);
-        assert_eq!(rename_episode_number("Example Show 55.mkv"), None);
+        assert_eq!(rename_episode_number("[Asakura] Tensei Shitara Slime Datta Ken 01 [BDRip 1920x1080 x265 10bit FLAC] [DA6CE52F].mkv"), Some(1));
+        assert_eq!(rename_episode_number("[Asakura] Tensei Shitara Slime Datta Ken 24.5 [BDRip].mkv"), None);
+        assert_eq!(rename_episode_number("Example Show 55.mkv"), Some(55));
     }
 
     #[test]

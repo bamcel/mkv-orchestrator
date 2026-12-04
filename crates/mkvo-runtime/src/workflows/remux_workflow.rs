@@ -2,6 +2,31 @@ use super::*;
 use base64::Engine as _;
 
 impl MkvoRuntime {
+    pub async fn discover_subtitle_fonts(&self, request: MuxPreviewRequest) -> RuntimeResult<Vec<String>> {
+        let files = self.current_domain_files().await;
+        let executable = self.tool_path("mkvextract").await?;
+        let mut fonts = BTreeSet::new();
+        for file in files.iter().filter(|file| request.selected_paths.iter().any(|path| same_path(Path::new(path), &file.path))) {
+            let selection = request.subtitle_track_selections.iter().find(|row| same_path(Path::new(&row.file_path), &file.path));
+            for track in file.tracks.iter().filter(|track| track.kind == TrackKind::Subtitle && is_formatable_text_subtitle(track) && !is_srt_track(track)
+                && selection.is_some_and(|row| row.track_ids.contains(&track.mkvmerge_id))) {
+                let path = std::env::temp_dir().join(format!("mkvo-fonts-{}.ass", uuid::Uuid::new_v4()));
+                let invocation = ToolInvocation {
+                    tool: "mkvextract".to_owned(), executable: executable.clone(),
+                    arguments: vec!["tracks".to_owned(), file.path.to_string_lossy().into_owned(), format!("{}:{}", track.mkvmerge_id, path.display())],
+                    working_directory: None, expected_outputs: vec![path.clone()],
+                };
+                let result = self.dependencies().tool_executor.execute(&invocation, tokio_util::sync::CancellationToken::new()).await;
+                let content = tokio::fs::read_to_string(&path).await;
+                let _ = tokio::fs::remove_file(&path).await;
+                let execution = result?;
+                if execution.exit_code != Some(0) { return Err(RuntimeError::invalid("Could not read subtitle fonts with mkvextract.")); }
+                let content = content.map_err(|error| RuntimeError::internal(error.to_string()))?;
+                fonts.extend(ass_font_family_names(&content));
+            }
+        }
+        Ok(fonts.into_iter().collect())
+    }
     pub(super) async fn build_mux_preview_impl(
         &self,
         request: MuxPreviewRequest,
@@ -253,7 +278,7 @@ impl MkvoRuntime {
                     .map(|selection| selection.track_ids.iter().copied().collect::<BTreeSet<_>>());
                 let transforms = file.tracks.iter().filter(|track| {
                     track.kind == TrackKind::Subtitle
-                        && is_formatable_text_subtitle(track)
+                        && is_formatable_text_subtitle(track) && (request.subtitle_source_font.trim().is_empty() || !is_srt_track(track))
                         && selected_track_ids.as_ref().is_none_or(|ids| ids.contains(&track.mkvmerge_id))
                 }).map(|track| {
                     let stem = item.source.file_stem().map_or_else(String::new, |value| value.to_string_lossy().into_owned());
@@ -346,6 +371,7 @@ impl MkvoRuntime {
                 .clone()
                 .unwrap_or_default(),
         );
+        context.attributes.insert("subtitleSourceFont".to_owned(), request.subtitle_source_font.trim().to_owned());
         context.attributes.insert("subtitleFontFamily".to_owned(), request.subtitle_font_family.trim().to_owned());
         context.attributes.insert("subtitleFontSize".to_owned(), request.subtitle_font_size.trim().to_owned());
         context.attributes.insert("subtitlePrimaryColor".to_owned(), request.subtitle_primary_color.trim().to_owned());
@@ -640,7 +666,10 @@ impl MkvoRuntime {
         let mut replaced_font_names = BTreeSet::new();
         for track in &item.subtitle_transforms {
             let content = tokio::fs::read_to_string(&track.temporary_path).await.map_err(|error| ApplicationError::Internal(format!("could not read extracted subtitle {}: {error}", track.temporary_path.display())))?;
-            let transformed = if track.source_format.eq_ignore_ascii_case("srt") {
+            let source_font = attributes.get("subtitleSourceFont").map_or("", String::as_str);
+            let transformed = if !source_font.is_empty() {
+                replace_specific_ass_font(&content, source_font, font)?
+            } else if track.source_format.eq_ignore_ascii_case("srt") {
                 transform_srt_document(&content, font, font_size, &primary_color, &outline_color, outline_size, offset)?
             } else {
                 replaced_font_names.extend(ass_font_names(&content));
@@ -927,7 +956,8 @@ fn track_order_for(file: &MediaFile, template_tracks: &[&MediaTrack]) -> Result<
 fn tracks_match(left: &MediaTrack, right: &MediaTrack) -> bool {
     left.kind == right.kind
         && left.language_or_undetermined().eq_ignore_ascii_case(right.language_or_undetermined())
-        && left.name.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(right.name.as_deref().unwrap_or("").trim())
+        && (left.kind == TrackKind::Video
+            || left.name.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(right.name.as_deref().unwrap_or("").trim()))
         && left.codec_id.as_deref().unwrap_or(&left.codec).eq_ignore_ascii_case(right.codec_id.as_deref().unwrap_or(&right.codec))
         && left.channels == right.channels
 }
@@ -996,6 +1026,10 @@ fn font_match_key(value: &str) -> String {
 }
 
 fn ass_font_names(content: &str) -> BTreeSet<String> {
+    ass_font_family_names(content).iter().map(|name| font_match_key(name)).collect()
+}
+
+fn ass_font_family_names(content: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut section = "";
     let mut font_index = None;
@@ -1007,7 +1041,7 @@ fn ass_font_names(content: &str) -> BTreeSet<String> {
                 font_index = value.split(',').map(str::trim).position(|field| field.eq_ignore_ascii_case("Fontname"));
             } else if let Some(value) = line.strip_prefix("Style:") {
                 if let Some(name) = font_index.and_then(|index| value.split(',').nth(index)).map(str::trim).filter(|name| !name.is_empty()) {
-                    names.insert(font_match_key(name));
+                    names.insert(name.to_owned());
                 }
             }
         }
@@ -1016,7 +1050,7 @@ fn ass_font_names(content: &str) -> BTreeSet<String> {
             let value = &rest[index + 3..];
             let end = value.find(['\\', '}']).unwrap_or(value.len());
             let name = value[..end].trim();
-            if !name.is_empty() { names.insert(font_match_key(name)); }
+            if !name.is_empty() { names.insert(name.to_owned()); }
             rest = &value[end..];
         }
     }
@@ -1066,6 +1100,57 @@ fn srt_text_to_ass(value: &str) -> String {
         .replace("<i>", "{\\i1}").replace("</i>", "{\\i0}")
         .replace("<b>", "{\\b1}").replace("</b>", "{\\b0}")
         .replace("<u>", "{\\u1}").replace("</u>", "{\\u0}")
+}
+
+fn replace_specific_ass_font(content: &str, source: &str, replacement: &str) -> Result<String, ApplicationError> {
+    if replacement.contains([',', '\\', '{', '}', '\n', '\r']) {
+        return Err(ApplicationError::InvalidRequest("Invalid replacement font family.".to_owned()));
+    }
+    let mut styles = false;
+    let mut font_index = None;
+    let mut matched = false;
+    let mut output = String::new();
+    for raw in content.split_inclusive('\n') {
+        let newline = if raw.ends_with("\r\n") { "\r\n" } else if raw.ends_with('\n') { "\n" } else { "" };
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') { styles = trimmed.eq_ignore_ascii_case("[V4+ Styles]") || trimmed.eq_ignore_ascii_case("[V4 Styles]"); }
+        let mut next = line.to_owned();
+        if styles {
+            if let Some(value) = trimmed.strip_prefix("Format:") {
+                font_index = value.split(',').position(|field| field.trim().eq_ignore_ascii_case("Fontname"));
+            } else if let Some(value) = line.strip_prefix("Style:") {
+                let mut fields = value.split(',').map(str::to_owned).collect::<Vec<_>>();
+                if let Some(index) = font_index.filter(|index| *index < fields.len()) {
+                    if fields[index].trim().eq_ignore_ascii_case(source.trim()) {
+                        fields[index] = replacement.to_owned(); matched = true;
+                        next = format!("Style:{}", fields.join(","));
+                    }
+                }
+            }
+        }
+        // Only replace explicit font overrides inside ASS override blocks.
+        let mut rest = next.as_str();
+        while let Some(open) = rest.find('{') {
+            output.push_str(&rest[..open + 1]);
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find('}') else { break; };
+            let mut block = &rest[..close];
+            while let Some(index) = block.find("\\fn") {
+                output.push_str(&block[..index + 3]);
+                block = &block[index + 3..];
+                let end = block.find('\\').unwrap_or(block.len());
+                if block[..end].trim().eq_ignore_ascii_case(source.trim()) {
+                    output.push_str(replacement); matched = true;
+                } else { output.push_str(&block[..end]); }
+                block = &block[end..];
+            }
+            output.push_str(block); output.push('}'); rest = &rest[close + 1..];
+        }
+        output.push_str(rest); output.push_str(newline);
+    }
+    let _ = matched;
+    Ok(output)
 }
 
 fn transform_ass_document(content: &str, font: &str, font_size: &str, primary_color: &str, outline_color: &str, outline_size: &str, offset_ms: i64) -> Result<String, ApplicationError> {
@@ -1250,6 +1335,24 @@ mod subtitle_match_tests {
     }
 
     #[test]
+    fn matches_batch_video_tracks_with_episode_specific_titles() {
+        let template_tracks = [
+            track(0, 1, TrackKind::Video, "Episode One"),
+            track(1, 2, TrackKind::Subtitle, "Dialogue"),
+            track(2, 3, TrackKind::Subtitle, "Signs/Songs"),
+        ];
+        let desired = vec![&template_tracks[0], &template_tracks[2], &template_tracks[1]];
+        for title in ["Episode One", "Episode Two", "Episode Three", ""] {
+            let target = file(vec![
+                track(0, 1, TrackKind::Video, title),
+                track(1, 2, TrackKind::Subtitle, "Dialogue"),
+                track(2, 3, TrackKind::Subtitle, "Signs/Songs"),
+            ]);
+            assert_eq!(track_order_for(&target, &desired), Ok(vec![0, 2, 1]));
+        }
+    }
+
+    #[test]
     fn refuses_to_guess_between_duplicate_track_signatures() {
         let template_tracks = [track(0, 1, TrackKind::Subtitle, "Dialogue")];
         let target = file(vec![
@@ -1267,6 +1370,16 @@ mod subtitle_match_tests {
         let result = transform_ass_document(source, "Noto Sans", "56", "&H0000FFFF", "&H00FF0000", "3.5", 0).expect("transform");
         assert!(result.contains("Style: Default,Noto Sans,56,&H0000FFFF,&H00FF0000,3.5,-1"));
         assert!(result.contains("Dialogue: 0,0:00:01.00,0:00:02.00,{\\fnNoto Sans}Hello, world"));
+    }
+
+    #[test]
+    fn replaces_only_the_requested_font_across_styles_and_inline_overrides() {
+        let source = "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,48\nStyle: Signs,Comic Sans,24\n[Events]\nDialogue: {\\fnArial}Hello{\\fnComic Sans}Sign\n";
+        let output = super::replace_specific_ass_font(source, "arial", "Andika Basic").unwrap();
+        assert!(output.contains("Style: Default,Andika Basic,48"));
+        assert!(output.contains("Style: Signs,Comic Sans,24"));
+        assert!(output.contains("{\\fnAndika Basic}Hello{\\fnComic Sans}Sign"));
+        assert_eq!(super::replace_specific_ass_font(source, "Missing", "Andika Basic").unwrap(), source);
     }
 
     #[test]

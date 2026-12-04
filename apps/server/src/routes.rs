@@ -76,6 +76,7 @@ pub(crate) fn api_router(state: AppState) -> Router {
             post(undo_rename_batch),
         )
         .route("/api/mux/preview", post(build_mux_preview))
+        .route("/api/subtitles/fonts", post(discover_subtitle_fonts))
         .route("/api/mux/apply", post(start_mux_apply))
         .route("/api/propedit/template", post(load_propedit_template))
         .route("/api/propedit/preview", post(build_propedit_preview))
@@ -257,6 +258,12 @@ async fn build_mux_preview(
     Json(request): Json<MuxPreviewRequest>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.runtime.build_mux_preview(request).await?))
+}
+
+async fn discover_subtitle_fonts(
+    State(state): State<AppState>, Json(request): Json<MuxPreviewRequest>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.runtime.discover_subtitle_fonts(request).await?))
 }
 
 async fn start_mux_apply(

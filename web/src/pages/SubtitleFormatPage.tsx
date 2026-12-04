@@ -9,23 +9,39 @@ import { useMediaLibrary } from "../state/MediaLibraryContext";
 import { useOperationJob } from "../state/OperationJobContext";
 import { builtInSubtitleFonts, deleteImportedFont, fileToSubtitleFont, loadImportedFonts, registerPreviewFont, resolveFontData, type SubtitleFont } from "../lib/subtitleFonts";
 
+const preferencesKey = "mkvo.web.subtitleFormat";
+type FormatPreferences = {
+  specificFont: boolean; sourceFont: string; fontFamily: string; fontSize: string; selectedFontId: string;
+  primaryColor: string; outlineColor: string; outlineSize: string;
+  keepTiming: boolean; timingOffset: string; selectedTrackIds: Record<string, number[]>;
+};
+function readPreferences(): Partial<FormatPreferences> {
+  try { return JSON.parse(localStorage.getItem(preferencesKey) ?? "{}") ?? {}; }
+  catch { return {}; }
+}
+
 export function SubtitleFormatPage() {
+  const saved = useRef(readPreferences()).current;
   const { files, selectedPaths, setSelectedPaths, toggleSelectedPath } = useMediaLibrary();
   const operation = useOperationJob();
   const mkvFiles = useMemo(() => files.filter((file) => file.extension.toLowerCase() === ".mkv"), [files]);
   const selectedMkvPaths = useMemo(() => selectedPaths.filter((path) => mkvFiles.some((file) => samePath(file.path, path))), [mkvFiles, selectedPaths]);
-  const [fontFamily, setFontFamily] = useState("Andika Basic");
-  const [fontSize, setFontSize] = useState("48");
+  const [specificFont, setSpecificFont] = useState(saved.specificFont ?? false);
+  const [availableSourceFonts, setAvailableSourceFonts] = useState<string[]>([]);
+  const [loadingSourceFonts, setLoadingSourceFonts] = useState(false);
+  const [sourceFont, setSourceFont] = useState(saved.sourceFont ?? "" );
+  const [fontFamily, setFontFamily] = useState(saved.fontFamily ?? "Andika Basic");
+  const [fontSize, setFontSize] = useState(saved.fontSize ?? "48");
   const [fontLibrary, setFontLibrary] = useState<SubtitleFont[]>(builtInSubtitleFonts);
-  const [selectedFontId, setSelectedFontId] = useState(builtInSubtitleFonts[0].id);
+  const [selectedFontId, setSelectedFontId] = useState(saved.selectedFontId ?? builtInSubtitleFonts[0].id);
   const [fontFileName, setFontFileName] = useState("");
   const [fontDataBase64, setFontDataBase64] = useState("");
-  const [primaryColor, setPrimaryColor] = useState("#FFFFFF");
-  const [outlineColor, setOutlineColor] = useState("#000000");
-  const [outlineSize, setOutlineSize] = useState("2");
-  const [keepTiming, setKeepTiming] = useState(true);
-  const [timingOffset, setTimingOffset] = useState("0");
-  const [selectedTrackIds, setSelectedTrackIds] = useState<Record<string, number[]>>({});
+  const [primaryColor, setPrimaryColor] = useState(saved.primaryColor ?? "#FFFFFF");
+  const [outlineColor, setOutlineColor] = useState(saved.outlineColor ?? "#000000");
+  const [outlineSize, setOutlineSize] = useState(saved.outlineSize ?? "2");
+  const [keepTiming, setKeepTiming] = useState(saved.keepTiming ?? true);
+  const [timingOffset, setTimingOffset] = useState(saved.timingOffset ?? "0");
+  const [selectedTrackIds, setSelectedTrackIds] = useState<Record<string, number[]>>(saved.selectedTrackIds ?? {});
   const [previewResult, setPreviewResult] = useState<MuxPreviewResponse | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [status, setStatus] = useState("Select MKV files and choose the new subtitle style. SRT tracks will be converted to ASS.");
@@ -48,9 +64,16 @@ export function SubtitleFormatPage() {
 
   useEffect(() => {
     void loadSavedFonts();
-    void selectFont(builtInSubtitleFonts[0]);
+
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(preferencesKey, JSON.stringify({ specificFont, sourceFont, fontFamily, fontSize, selectedFontId,
+        primaryColor, outlineColor, outlineSize, keepTiming, timingOffset, selectedTrackIds }));
+    } catch { /* Formatting remains available when browser storage is unavailable. */ }
+  }, [specificFont, sourceFont, fontFamily, fontSize, selectedFontId, primaryColor, outlineColor, outlineSize, keepTiming, timingOffset, selectedTrackIds]);
 
   async function loadSavedFonts() {
     try {
@@ -58,7 +81,10 @@ export function SubtitleFormatPage() {
       const serverFonts = (settings.subtitleFonts ?? []).map((font) => ({ ...font, builtIn: false } satisfies SubtitleFont));
       const legacyFonts = await loadImportedFonts().catch(() => []);
       const imported = uniqueFonts([...serverFonts, ...legacyFonts]);
-      setFontLibrary([...builtInSubtitleFonts, ...imported]);
+      const library = [...builtInSubtitleFonts, ...imported];
+      setFontLibrary(library);
+      await selectFont(library.find((font) => font.id === saved.selectedFontId) ?? builtInSubtitleFonts[0]);
+      if (saved.fontFamily) setFontFamily(saved.fontFamily);
       if (legacyFonts.some((font) => !serverFonts.some((saved) => saved.id === font.id))) {
         await saveWebSettings({ subtitleFonts: imported.map(fontDto) });
       }
@@ -132,21 +158,36 @@ export function SubtitleFormatPage() {
       removeUnwantedAudioLanguages: false, keepAudioLanguages: "", removeUnwantedSubtitleLanguages: false, keepSubtitleLanguages: "", removeUnwantedTrackIds: false, removeTrackIdsText: "",
       preserveChapters: true, preserveAttachments: true, preserveOriginal: false, remuxOutputSuffix: ".remuxed",
       reorderTracks: false, reorderTemplatePath: "", reorderTemplateTrackIds: [],
-      formatSubtitles: true, subtitleTrackSelections: selectedMkvPaths.map((filePath) => ({ filePath, trackIds: selectedTrackIds[pathKey(filePath)] ?? [] })), subtitleFontFamily: fontFamily.trim(), subtitleFontSize: fontSize, subtitlePrimaryColor: primaryColor, subtitleOutlineColor: outlineColor, subtitleOutlineSize: outlineSize, subtitleFontFileName: fontFileName, subtitleFontDataBase64: fontDataBase64, subtitleTimingOffsetMs: offsetMs,
+      formatSubtitles: true, subtitleSourceFont: specificFont ? sourceFont.trim() : "", subtitleTrackSelections: selectedMkvPaths.map((filePath) => ({ filePath, trackIds: selectedTrackIds[pathKey(filePath)] ?? [] })), subtitleFontFamily: fontFamily.trim(), subtitleFontSize: fontSize, subtitlePrimaryColor: primaryColor, subtitleOutlineColor: outlineColor, subtitleOutlineSize: outlineSize, subtitleFontFileName: fontFileName, subtitleFontDataBase64: fontDataBase64, subtitleTimingOffsetMs: offsetMs,
       muxMatchingExternalSubtitles: false, manualSubtitleSelections: [], externalSubtitleLanguage: "und", externalSubtitleTrackName: null, externalSubtitleFormats: "", preserveExternalSubtitleFiles: true, skipMuxIfSubtitleAlreadyExists: false,
       extractSubtitles: false, extractSubtitleLanguages: "", extractOverwriteExistingFiles: false, convertMp4ToMkv: false, deleteMp4AfterConvert: false,
       planId: plan?.planId ?? null, planFingerprint: plan?.planFingerprint ?? null, idempotencyKey: plan?.idempotencyKey ?? null
     };
   }
 
+  async function loadSourceFonts() {
+    setLoadingSourceFonts(true);
+    try {
+      const response = await fetch("/api/subtitles/fonts", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request())
+      });
+      if (!response.ok) throw new Error("Subtitle fonts could not be read. Check your connection and selected tracks.");
+      const fonts: string[] = await response.json();
+      setAvailableSourceFonts(fonts);
+      if (!fonts.includes(sourceFont)) setSourceFont(fonts[0] ?? "");
+      setStatus(fonts.length ? `Found ${fonts.length} font families across the selected subtitle tracks.` : "No ASS/SSA fonts found in the selected tracks. SRT does not define fonts.");
+    } catch (error) { setStatus(error instanceof Error ? error.message : "Font discovery failed."); }
+    finally { setLoadingSourceFonts(false); }
+  }
+
   function runPreview() {
-    if (!fontFamily.trim() || selectedMkvPaths.length === 0 || selectedTrackCount === 0) return;
+    if ((specificFont && !sourceFont.trim()) || !fontFamily.trim() || selectedMkvPaths.length === 0 || selectedTrackCount === 0) return;
     setSummaryOpen(true);
     preview.mutate(request());
   }
 
   async function runApply() {
-    if (!fontFamily.trim() || selectedMkvPaths.length === 0 || selectedTrackCount === 0) return;
+    if ((specificFont && !sourceFont.trim()) || !fontFamily.trim() || selectedMkvPaths.length === 0 || selectedTrackCount === 0) return;
     try {
       const plan = await preview.mutateAsync(request());
       if (!plan.actions.length) { setStatus("No compatible subtitle changes are available."); return; }
@@ -198,6 +239,19 @@ export function SubtitleFormatPage() {
       <section className="operation-sidebar flex min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-card p-3">
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
           <h2 className="text-base font-semibold">Format Options</h2>
+          <label className="block text-xs font-semibold text-muted">Font replacement
+            <select aria-label="Font replacement mode" value={specificFont ? "specific" : "all"} onChange={(event) => { setSpecificFont(event.target.value === "specific"); setPreviewResult(null); }} className="mt-1.5 h-9 w-full rounded-md border border-border bg-input px-2 text-sm">
+              <option value="all">Replace all fonts</option><option value="specific">Replace a specific font</option>
+            </select>
+          </label>
+          {specificFont ? <label className="block text-xs font-semibold text-muted">Original font — entire batch
+            <select aria-label="Original font for entire batch" value={sourceFont} onChange={(event) => { setSourceFont(event.target.value); setPreviewResult(null); }} className="mt-1.5 h-9 w-full rounded-md border border-border bg-input px-2 text-sm">
+              <option value="">Select a font</option>
+              {[...new Set([...availableSourceFonts, ...(sourceFont ? [sourceFont] : [])])].map((font) => <option key={font} value={font}>{font}</option>)}
+            </select>
+            <button type="button" disabled={loadingSourceFonts || selectedMkvPaths.length === 0} onClick={() => void loadSourceFonts()} className="mt-2 rounded-md border border-border bg-button px-3 py-2 text-xs disabled:opacity-50">{loadingSourceFonts ? "Reading subtitle fonts…" : "Load fonts from selected tracks"}</button>
+            <span className="mt-1 block font-normal leading-5">Replaces this font in every selected ASS/SSA track. Other fonts, styling and timing stay unchanged. SRT tracks are excluded.</span>
+          </label> : null}
           <label className="block"><span className="text-xs font-semibold text-muted">Saved font</span><select aria-label="Saved font" value={selectedFontId} onChange={(event) => { const font = fontLibrary.find((item) => item.id === event.target.value); if (font) void selectFont(font); }} className="mt-1.5 h-9 w-full rounded-md border border-border bg-input px-2 text-sm"><optgroup label="Bundled fonts">{fontLibrary.filter((font) => font.builtIn).map((font) => <option key={font.id} value={font.id}>{font.family}</option>)}</optgroup>{fontLibrary.some((font) => !font.builtIn) ? <optgroup label="Imported fonts">{fontLibrary.filter((font) => !font.builtIn).map((font) => <option key={font.id} value={font.id}>{font.family}</option>)}</optgroup> : null}</select></label>
           <div className="flex gap-2"><label className="flex h-9 flex-1 cursor-pointer items-center justify-center rounded-md border border-border bg-button px-2 text-xs font-semibold">Import .ttf/.otf<input aria-label="Import font file" type="file" accept=".ttf,.otf,font/ttf,font/otf" className="sr-only" onChange={(event) => { void importFont(event.target.files?.[0]); event.target.value = ""; }} /></label><button type="button" onClick={() => void removeSelectedFont()} disabled={fontLibrary.find((font) => font.id === selectedFontId)?.builtIn !== false} className="h-9 rounded-md border border-border px-2 text-xs disabled:text-disabled">Remove imported</button></div>
           <label className="block"><span className="text-xs font-semibold text-muted">ASS font family name</span><input aria-label="New font family" value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); setPreviewResult(null); }} className="mt-1.5 h-9 w-full rounded-md border border-border bg-input px-3 text-sm" placeholder="Font family" /></label>

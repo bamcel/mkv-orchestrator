@@ -19,7 +19,7 @@ import { useMediaLibrary } from "../state/MediaLibraryContext";
 import { useInvalidatePropEditTemplate, usePropEditTemplate } from "../state/propEditTemplate";
 import { useOperationJob } from "../state/OperationJobContext";
 
-type TitleMode = "keep" | "remove" | "file" | "episode_title" | "custom";
+type TitleMode = "keep" | "remove" | "file" | "episode_title" | "season_episode_title" | "custom";
 type TrackType = "audio" | "subtitle";
 
 const audioNamePresets = ["English", "Japanese", "Commentary"];
@@ -29,6 +29,7 @@ const configurationStorageKey = "mkvo.web.trackPropertiesConfiguration";
 const configurationVersion = 8;
 const metadataTrackNameValue = "__mkvo_metadata_track_name__";
 const channelTrackNameValue = "__mkvo_channel_track_name__";
+const languageTrackNameValue = "__mkvo_language_track_name__";
 const codecChannelTrackNameValue = "__mkvo_codec_channel_track_name__";
 
 type StoredTrackPropertiesConfiguration = {
@@ -310,7 +311,7 @@ export function TrackPropertiesPage() {
       else next.delete(key);
       return next;
     });
-    if (value) updateTrack(type, trackNumber, { nameFromMetadata: false, nameFromChannels: false, nameFromCodecChannels: false });
+    if (value) updateTrack(type, trackNumber, { nameFromMetadata: false, nameFromChannels: false, nameFromCodecChannels: false, nameFromLanguage: false });
   }
 
   const audioFlagOptions = ["Keep existing", ...audioTracks.map((track) => track.trackLabel), "None"];
@@ -360,7 +361,7 @@ export function TrackPropertiesPage() {
               onChange={setVideoMode}
               customValue={customVideoTitle}
               onCustomChange={setCustomVideoTitle}
-              labels={{ remove: "Remove video name", keep: "Keep existing", file: "Use file name", episode_title: "Use episode title", custom: "Custom name" }}
+              labels={{ remove: "Remove video name", keep: "Keep existing", file: "Use file name", episode_title: "Use episode title", season_episode_title: "Season Episode - Episode Title", custom: "Custom name" }}
             />
 
             <label className="mt-3 block text-xs font-semibold text-muted" htmlFor="video-default-flag">Set video default flag</label>
@@ -488,14 +489,14 @@ function TitleModeGroup({ title, value, onChange, customValue, onCustomChange, l
   onChange: (value: TitleMode) => void;
   customValue: string;
   onCustomChange: (value: string) => void;
-  labels: Record<TitleMode, string>;
+  labels: Partial<Record<TitleMode, string>>;
 }) {
   const inputId = `${title.toLowerCase().replace(/\s+/g, "-")}-mode`;
   return (
     <label className="mt-3 block" htmlFor={inputId}>
       <span className="text-xs font-semibold text-muted">{title}</span>
       <select id={inputId} value={value} onChange={(event) => onChange(event.target.value as TitleMode)} className="mt-1.5 h-9 w-full rounded-md border border-border bg-input px-3 text-sm text-text outline-none focus:border-accent">
-        {(["keep", "file", "episode_title", "custom", "remove"] as TitleMode[]).map((mode) => <option key={mode} value={mode}>{labels[mode]}</option>)}
+        {(["keep", "file", "episode_title", "season_episode_title", "custom", "remove"] as TitleMode[]).filter((mode) => labels[mode]).map((mode) => <option key={mode} value={mode}>{labels[mode]}</option>)}
       </select>
       {value === "custom" ? (
         <input
@@ -565,7 +566,9 @@ function TrackEditor({ title, rows, type, defaultValue, onDefaultChange, forcedV
                 const isCustom = customTrackKeys.has(getTrackKey(type, track.trackNumber));
                 const nameOptions = buildTrackOptions(namePresets, track.editedName, track.currentName);
                 const languageOptions = buildTrackOptions(languagePresets, track.editedLanguage, track.currentLanguage);
-                const selectedName = track.nameFromCodecChannels
+                const selectedName = track.nameFromLanguage
+                  ? languageTrackNameValue
+                  : track.nameFromCodecChannels
                   ? codecChannelTrackNameValue
                   : track.nameFromChannels
                     ? channelTrackNameValue
@@ -583,7 +586,7 @@ function TrackEditor({ title, rows, type, defaultValue, onDefaultChange, forcedV
                       {isCustom ? (
                         <input
                           value={track.editedName}
-                          onChange={(event) => onChange(type, track.trackNumber, { editedName: event.target.value, nameFromMetadata: false, nameFromChannels: false, nameFromCodecChannels: false })}
+                          onChange={(event) => onChange(type, track.trackNumber, { editedName: event.target.value, nameFromMetadata: false, nameFromChannels: false, nameFromCodecChannels: false, nameFromLanguage: false })}
                           placeholder="Type custom name"
                           className="h-8 w-full rounded-md border border-border bg-input px-3 text-sm text-text outline-none placeholder:text-subtle focus:border-accent"
                         />
@@ -593,16 +596,19 @@ function TrackEditor({ title, rows, type, defaultValue, onDefaultChange, forcedV
                           onChange={(event) => onChange(
                             type,
                             track.trackNumber,
-                            event.target.value === codecChannelTrackNameValue
-                              ? { nameFromCodecChannels: true, nameFromChannels: false, nameFromMetadata: false }
+                            event.target.value === languageTrackNameValue
+                              ? { nameFromLanguage: true, nameFromCodecChannels: false, nameFromChannels: false, nameFromMetadata: false }
+                              : event.target.value === codecChannelTrackNameValue
+                              ? { nameFromCodecChannels: true, nameFromLanguage: false, nameFromChannels: false, nameFromMetadata: false }
                               : event.target.value === channelTrackNameValue
-                              ? { nameFromChannels: true, nameFromMetadata: false, nameFromCodecChannels: false }
+                              ? { nameFromChannels: true, nameFromMetadata: false, nameFromCodecChannels: false, nameFromLanguage: false }
                               : event.target.value === metadataTrackNameValue
-                                ? { nameFromMetadata: true, nameFromChannels: false, nameFromCodecChannels: false }
-                                : { editedName: event.target.value, nameFromMetadata: false, nameFromChannels: false, nameFromCodecChannels: false }
+                                ? { nameFromMetadata: true, nameFromChannels: false, nameFromCodecChannels: false, nameFromLanguage: false }
+                                : { editedName: event.target.value, nameFromMetadata: false, nameFromChannels: false, nameFromCodecChannels: false, nameFromLanguage: false }
                           )}
                           className="h-8 w-full rounded-md border border-border bg-input px-3 text-sm text-text outline-none focus:border-accent"
                         >
+                          {type === "audio" && <option value={languageTrackNameValue}>Auto Language</option>}
                           {type === "audio" && <option value={metadataTrackNameValue}>Auto Sort: [codec] [language] [channel]</option>}
                           {type === "audio" && <option value={codecChannelTrackNameValue}>Auto Sort: [codec] [channel]</option>}
                           {type === "audio" && <option value={channelTrackNameValue}>Auto Sort: [channel]</option>}

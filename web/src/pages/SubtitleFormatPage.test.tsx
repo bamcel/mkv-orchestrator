@@ -1,13 +1,15 @@
 import { useEffect } from "react";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 import { SubtitleFormatPage } from "./SubtitleFormatPage";
 import { MediaLibraryProvider, useMediaLibrary } from "../state/MediaLibraryContext";
 import { OperationJobProvider } from "../state/OperationJobContext";
 import { renderWithBackend } from "../test/render";
 import type { MediaFileRow, MuxPreviewRequest, WebSettings } from "../api";
+
+beforeEach(() => localStorage.removeItem("mkvo.web.subtitleFormat"));
 
 const files: MediaFileRow[] = ["01.mkv", "02.mkv"].map((fileName) => ({
   path: `/media/${fileName}`, fileName, extension: ".mkv", status: "Scanned", reader: "mkvmerge", codec: "HEVC", resolution: "1080p", bitDepth: "10", hdr: "", videoSummary: "", audioSummary: "jpn", subtitleSummary: "eng", attachmentSummary: "", attachments: [],
