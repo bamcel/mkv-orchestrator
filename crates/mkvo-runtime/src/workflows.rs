@@ -294,6 +294,7 @@ fn build_extractions(
     files
         .iter()
         .map(|file| {
+            let mut used_outputs = BTreeSet::new();
             let tracks = file
                 .tracks
                 .iter()
@@ -306,11 +307,22 @@ fn build_extractions(
                 })
                 .map(|track| {
                     let language = track.language_or_undetermined();
-                    let output = file.path.with_extension(format!(
-                        "{language}.{}.{}",
-                        track.mkvmerge_id,
-                        subtitle_extension(&track.codec)
-                    ));
+                    let label = track.name.as_deref()
+                        .map(mkvo_application::sanitize_file_name)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| track.mkvmerge_id.to_string());
+                    let extension = subtitle_extension(&track.codec);
+                    let mut suffix = format!("{language}.{label}.{extension}");
+                    let mut duplicate = 0;
+                    while !used_outputs.insert(suffix.to_lowercase()) {
+                        duplicate += 1;
+                        suffix = if duplicate == 1 {
+                            format!("{language}.{label}.{}.{extension}", track.mkvmerge_id)
+                        } else {
+                            format!("{language}.{label}.{}.{duplicate}.{extension}", track.mkvmerge_id)
+                        };
+                    }
+                    let output = file.path.with_extension(suffix);
                     TrackExtraction {
                         track_id: track.mkvmerge_id,
                         kind: TrackKind::Subtitle,
@@ -725,6 +737,26 @@ mod tests {
             provider_match: None,
             status: MediaStatus::Ready,
         }
+    }
+
+    #[test]
+    fn extracted_subtitles_use_safe_names_with_numeric_fallback_and_unique_outputs() {
+        let mut file = media("episode.mkv");
+        for (id, name) in [(1, Some("English")), (2, None), (3, Some("  ")),
+            (4, Some("Signs/Songs: English")), (5, Some("English"))] {
+            let mut track = file.tracks[0].clone();
+            track.mkvmerge_id = id;
+            track.kind = TrackKind::Subtitle;
+            track.codec = "SubRip".to_owned();
+            track.language = Some("eng".to_owned());
+            track.name = name.map(str::to_owned);
+            file.tracks.push(track);
+        }
+        let files = [file];
+        let result = build_extractions(&files, "eng", false);
+        let names = result[&files[0].path].iter().map(|track| track.output.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names, ["episode.eng.English.srt", "episode.eng.2.srt", "episode.eng.3.srt",
+            "episode.eng.Signs-Songs - English.srt", "episode.eng.English.5.srt"]);
     }
 
     #[test]

@@ -416,7 +416,9 @@ fn preserved_output_for(file: &MediaFile, suffix: &str) -> PathBuf {
 fn mark_duplicate_outputs(items: &mut [RemuxPlanItem]) {
     let mut outputs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
-        if !same_path(&item.source, &item.final_output) {
+        if item.mode != RemuxMode::ExtractSubtitles
+            && !same_path(&item.source, &item.final_output)
+        {
             outputs
                 .entry(path_key(&item.final_output))
                 .or_default()
@@ -502,6 +504,31 @@ mod tests {
         audio.codec = "AAC".to_owned();
         file.tracks.push(audio);
         file
+    }
+
+    #[test]
+    fn batch_extraction_checks_subtitle_files_instead_of_shared_parent_directory() {
+        for duplicate in [false, true] {
+            let files = vec![media("show/Episode 01.mkv"), media("show/Episode 02.mkv")];
+            let extractions = files.iter().enumerate().map(|(index, file)| {
+                (file.path.clone(), vec![TrackExtraction {
+                    track_id: 2,
+                    kind: TrackKind::Subtitle,
+                    output: PathBuf::from(format!("show/Episode {}.eng.2.srt", if duplicate { 0 } else { index })),
+                }])
+            }).collect();
+            let plan = RemuxPlanner.build_plan(RemuxPlanRequest {
+                mode: RemuxMode::ExtractSubtitles, files, extractions,
+                source_access: BTreeMap::new(), options: RemuxOptions::default(),
+                external_subtitles: BTreeMap::new(), existing_paths: BTreeSet::new(),
+                authorized_roots: Vec::new(), settings_fingerprint: "settings".to_owned(),
+                tool_fingerprints: BTreeMap::new(), expires_in_seconds: 60,
+                idempotency_key: IdempotencyKey::generate(),
+            }).unwrap();
+            assert!(plan.payload.items.iter().all(|item| item.can_apply() == !duplicate));
+            assert!(plan.payload.items.iter().all(|item| item.conflicts.iter()
+                .any(|conflict| conflict.kind == PlanConflictKind::DuplicateTarget) == duplicate));
+        }
     }
 
     #[test]
