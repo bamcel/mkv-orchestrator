@@ -76,6 +76,18 @@ impl MkvoRuntime {
         self.inner.current_scan.read().await.files.clone()
     }
 
+    pub(crate) async fn current_domain_file(&self, path: &Path) -> Option<MediaFile> {
+        let key = mkvo_application::paths::path_key(path);
+        self.inner
+            .current_scan
+            .read()
+            .await
+            .files
+            .iter()
+            .find(|file| mkvo_application::paths::path_key(&file.path) == key)
+            .cloned()
+    }
+
     pub(crate) fn dependencies(&self) -> &RuntimeDependencies {
         &self.inner.dependencies
     }

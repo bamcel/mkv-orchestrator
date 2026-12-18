@@ -598,15 +598,6 @@ impl MkvoRuntimeBuilder {
             .map_err(|error| RuntimeError::internal(error.to_string()))?
             .map_or_else(AppSettings::default, |(_, _, settings)| settings)
             .normalized();
-        self.config
-            .scan_worker_override
-            .get_or_insert(persisted_settings.workers.max_scan_workers);
-        self.config
-            .edit_worker_override
-            .get_or_insert(persisted_settings.workers.max_edit_workers);
-        self.config
-            .remux_worker_override
-            .get_or_insert(persisted_settings.workers.max_remux_workers);
         let quick_hash = persisted_settings
             .scan
             .use_quick_hash_on_unreliable_timestamps;

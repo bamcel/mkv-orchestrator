@@ -9,23 +9,23 @@
 
 use std::path::Path;
 
-/// Comparison key for a path: separators unified, case folded, and the Windows
-/// extended-length prefix removed.
+/// Comparison key that preserves Unix path spelling and normalizes Windows
+/// separators, case, and extended-length prefixes.
 ///
 /// This is a *textual* key for comparing paths that are already trusted or
 /// already resolved. It is not an authorization decision — that stays with the
 /// `AuthorizedRoots` service, which resolves symlinks.
 #[must_use]
 pub fn path_key(path: &Path) -> String {
-    let value = path.to_string_lossy().replace('\\', "/");
-    let value = value
-        .strip_prefix("//?/UNC/")
-        .map_or_else(
-            || value.strip_prefix("//?/").map(ToOwned::to_owned),
-            |rest| Some(format!("//{rest}")),
-        )
-        .unwrap_or(value);
-    value.to_lowercase()
+    let value = path.to_string_lossy();
+    if mkvo_domain::paths::is_windows_path(&value) {
+        let windows = value.replace('/', "\\");
+        mkvo_domain::normalized_path_text(Path::new(&windows))
+            .replace('\\', "/")
+            .to_lowercase()
+    } else {
+        value.into_owned()
+    }
 }
 
 /// True when `child` is `root` itself or sits underneath it.
@@ -34,15 +34,20 @@ pub fn path_key(path: &Path) -> String {
 /// `/media/show-extras`.
 #[must_use]
 pub fn path_contains(root: &Path, child: &Path) -> bool {
-    let root = path_key(root).trim_end_matches('/').to_owned();
+    let root = path_key(root);
+    let child = path_key(child);
     if root.is_empty() {
         return false;
     }
-    let child = path_key(child);
-    child == root
-        || child
-            .strip_prefix(&root)
-            .is_some_and(|tail| tail.starts_with('/'))
+    if root.ends_with('/') && child.starts_with(&root) {
+        return true;
+    }
+    let root = root.trim_end_matches('/');
+    !root.is_empty()
+        && (child == root
+            || child
+                .strip_prefix(root)
+                .is_some_and(|tail| tail.starts_with('/')))
 }
 
 #[cfg(test)]
@@ -95,5 +100,25 @@ mod tests {
     #[test]
     fn an_empty_root_never_contains_anything() {
         assert!(!path_contains(Path::new(""), Path::new("/media/ep1.mkv")));
+    }
+
+    #[test]
+    fn filesystem_root_contains_itself_and_absolute_descendants() {
+        assert!(path_contains(Path::new("/"), Path::new("/")));
+        assert!(path_contains(Path::new("/"), Path::new("/media/file.mkv")));
+        assert!(!path_contains(Path::new("/"), Path::new("media/file.mkv")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_comparisons_preserve_case_and_literal_backslashes() {
+        assert!(!path_contains(
+            Path::new("/media/Show"),
+            Path::new("/media/show/a.mkv")
+        ));
+        assert!(!path_contains(
+            Path::new("/media/Show"),
+            Path::new(r"/media/Show\a.mkv")
+        ));
     }
 }

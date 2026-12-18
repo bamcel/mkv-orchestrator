@@ -3,7 +3,7 @@ use super::*;
 impl MkvoRuntime {
     pub async fn get_status(&self) -> RuntimeResult<AppStatus> {
         let tools = self.inner.dependencies.tools.all_statuses().await?;
-        let (default_root, library_roots) = self.scan_locations().await;
+        let (default_root, library_roots) = self.scan_locations().await?;
 
         // The host's own roots come from how it was launched; the library roots
         // are the user's. Both are shortcuts the browser offers, so callers see
@@ -75,17 +75,9 @@ impl MkvoRuntime {
         Some(self.inner.config.media_root.clone())
     }
 
-    async fn scan_locations(&self) -> (Option<PathBuf>, Vec<LibraryRoot>) {
-        self.settings_service()
-            .load()
-            .await
-            .map(|loaded| {
-                (
-                    loaded.settings.scan.default_root,
-                    loaded.settings.scan.library_roots,
-                )
-            })
-            .unwrap_or_default()
+    async fn scan_locations(&self) -> RuntimeResult<(Option<PathBuf>, Vec<LibraryRoot>)> {
+        let scan = self.inner.dependencies.settings.load().await?.0.scan;
+        Ok((scan.default_root, scan.library_roots))
     }
 
     pub(super) async fn browse_file_system_impl(
@@ -115,7 +107,7 @@ impl MkvoRuntime {
         let requested = match path.filter(|value| !value.trim().is_empty()) {
             Some(value) => PathBuf::from(value),
             None => {
-                let (default_root, library_roots) = self.scan_locations().await;
+                let (default_root, library_roots) = self.scan_locations().await?;
                 match self.effective_media_root(default_root.as_ref(), &library_roots) {
                     Some(root) => root,
                     // Nothing configured: show what there is to choose from
@@ -206,18 +198,25 @@ impl MkvoRuntime {
     }
 
     pub async fn start_scan(&self, mut request: ScanRequest) -> RuntimeResult<ScanJobResponse> {
-        if request.max_workers.is_none() {
-            request.max_workers = Some(
-                self.settings_service()
-                    .load()
-                    .await?
-                    .settings
-                    .workers
-                    .max_scan_workers,
-            );
-        }
+        request.max_workers = Some(
+            match (request.max_workers, self.config().scan_worker_override) {
+                (Some(requested), Some(limit)) => requested.min(limit),
+                (None, Some(limit)) => limit,
+                (Some(requested), None) => requested,
+                (None, None) => {
+                    self.inner
+                        .dependencies
+                        .settings
+                        .load()
+                        .await?
+                        .0
+                        .workers
+                        .max_scan_workers
+                }
+            },
+        );
         if request.all_sources().is_empty() {
-            let (default_root, library_roots) = self.scan_locations().await;
+            let (default_root, library_roots) = self.scan_locations().await?;
             let root = self
                 .effective_media_root(default_root.as_ref(), &library_roots)
                 .ok_or_else(|| {
@@ -247,6 +246,8 @@ impl MkvoRuntime {
                 .map(mkvo_domain::ResourceClaim::read)
                 .collect(),
         };
+        let mut working_set = self.inner.current_scan.write().await;
+        let generation = working_set.generation.wrapping_add(1);
         let accepted = self
             .inner
             .jobs
@@ -254,13 +255,14 @@ impl MkvoRuntime {
                 let outcome = scan
                     .scan(&request, context.cancellation_token(), &context)
                     .await?;
+                context.ensure_not_canceled()?;
                 let state = scan_result_state(&outcome);
+                let summary = outcome.summary;
                 {
                     let mut current = current.write().await;
-                    current.updated_utc = Some(Utc::now());
-                    current.apply_scan(outcome.files.clone(), outcome.summary);
+                    context.ensure_not_canceled()?;
+                    current.complete_scan(generation, outcome);
                 }
-                let summary = outcome.summary;
                 let detail = format!(
                     "{} file(s): {} MKV, {} MP4, {} cached, {} failed",
                     summary.total, summary.mkv, summary.mp4, summary.cached, summary.failed
@@ -292,6 +294,8 @@ impl MkvoRuntime {
                 })
             })
             .await?;
+        working_set.generation = generation;
+        drop(working_set);
         let snapshot = self
             .inner
             .jobs
@@ -302,25 +306,12 @@ impl MkvoRuntime {
     }
 
     pub async fn get_scan_job(&self, id: &str) -> RuntimeResult<ScanJobResponse> {
-        let id = parse_job_id(id)?;
-        let snapshot = self
-            .inner
-            .jobs
-            .get(id)
-            .await?
-            .ok_or_else(|| RuntimeError::not_found(format!("scan job {id}")))?;
-        if snapshot.kind != JobKind::Scan {
-            return Err(RuntimeError::not_found(format!("scan job {id}")));
-        }
+        let snapshot = self.job_snapshot(id, true).await?;
         self.scan_job_response(&snapshot).await
     }
 
     pub async fn cancel_scan(&self, id: &str) -> RuntimeResult<ScanJobResponse> {
-        let id = parse_job_id(id)?;
-        let snapshot = self.inner.jobs.cancel(id).await?;
-        if snapshot.kind != JobKind::Scan {
-            return Err(RuntimeError::not_found(format!("scan job {id}")));
-        }
+        let snapshot = self.cancel_job(id, true).await?;
         self.scan_job_response(&snapshot).await
     }
 
@@ -381,8 +372,9 @@ impl MkvoRuntime {
     pub(crate) async fn apply_renames_to_working_set(&self, renames: &[(PathBuf, PathBuf)]) {
         {
             let mut state = self.inner.current_scan.write().await;
-            state.apply_renames(renames);
-            state.updated_utc = Some(Utc::now());
+            if state.apply_renames(renames) {
+                state.updated_utc = Some(Utc::now());
+            }
         }
         for (source, _) in renames {
             if let Err(error) = self.inner.dependencies.cache.remove(source).await {
@@ -394,7 +386,7 @@ impl MkvoRuntime {
             }
         }
         let targets: Vec<_> = renames.iter().map(|(_, target)| target.clone()).collect();
-        self.refresh_working_set(&targets).await;
+        self.refresh_working_set(&targets, None).await;
     }
 
     /// Re-read files an operation just changed, so the working set describes
@@ -405,7 +397,11 @@ impl MkvoRuntime {
     /// showing the old metadata until the user scanned again by hand. A file
     /// that can no longer be read is left as it was rather than dropped --
     /// a transient failure should not empty someone's working set.
-    pub(crate) async fn refresh_working_set(&self, paths: &[PathBuf]) {
+    pub(crate) async fn refresh_working_set(
+        &self,
+        paths: &[PathBuf],
+        add_if_source_is_present: Option<&Path>,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -439,6 +435,9 @@ impl MkvoRuntime {
         }
 
         let mut state = self.inner.current_scan.write().await;
+        let add_new = add_if_source_is_present
+            .is_some_and(|source| state.files.iter().any(|file| same_path(&file.path, source)));
+        let mut changed = false;
         for file in probed {
             if let Some(existing) = state
                 .files
@@ -446,9 +445,14 @@ impl MkvoRuntime {
                 .find(|candidate| same_path(&candidate.path, &file.path))
             {
                 *existing = file;
-            } else {
+                changed = true;
+            } else if add_new {
                 state.files.push(file);
+                changed = true;
             }
+        }
+        if !changed {
+            return;
         }
         state
             .files
@@ -459,7 +463,10 @@ impl MkvoRuntime {
 
     pub async fn clear_current_scan_files(&self) -> RuntimeResult<CurrentScanResponse> {
         let mut state = self.inner.current_scan.write().await;
-        *state = CurrentScanState::default();
+        *state = CurrentScanState {
+            generation: state.generation.wrapping_add(1),
+            ..CurrentScanState::default()
+        };
         Ok(current_scan_response(&state))
     }
 

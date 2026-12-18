@@ -15,10 +15,10 @@ use mkvo_contracts::{
 use mkvo_runtime::{
     RuntimeError,
     compat::{
-        LibraryAuditRequest, MediaServerConnectionRequest, MuxPreviewRequest,
-        PropEditPreviewRequest, PropEditTemplateRequest, RenameApplyRequest, RenamePreviewRequest,
-        RenameProviderTestRequest, RenameScopesRequest, RenameScopesResponse, RenameSearchRequest,
-        RenameSearchResponse,
+        AttachmentFontUsageRequest, LibraryAuditRequest, MediaServerConnectionRequest,
+        MuxPreviewRequest, PropEditPreviewRequest, PropEditTemplateRequest, RenameApplyRequest,
+        RenamePreviewRequest, RenameProviderTestRequest, RenameScopesRequest, RenameScopesResponse,
+        RenameSearchRequest, RenameSearchResponse,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,7 @@ pub(crate) fn api_router(state: AppState) -> Router {
         )
         .route("/api/mux/preview", post(build_mux_preview))
         .route("/api/subtitles/fonts", post(discover_subtitle_fonts))
+        .route("/api/attachments/font-usage", post(attachment_font_usage))
         .route("/api/mux/apply", post(start_mux_apply))
         .route("/api/propedit/template", post(load_propedit_template))
         .route("/api/propedit/preview", post(build_propedit_preview))
@@ -261,9 +262,22 @@ async fn build_mux_preview(
 }
 
 async fn discover_subtitle_fonts(
-    State(state): State<AppState>, Json(request): Json<MuxPreviewRequest>,
+    State(state): State<AppState>,
+    Json(request): Json<MuxPreviewRequest>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.runtime.discover_subtitle_fonts(request).await?))
+}
+
+async fn attachment_font_usage(
+    State(state): State<AppState>,
+    Json(request): Json<AttachmentFontUsageRequest>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state
+            .runtime
+            .attachment_font_usage(&request.file_path)
+            .await?,
+    ))
 }
 
 async fn start_mux_apply(

@@ -31,6 +31,22 @@ function SrtScan() {
   return null;
 }
 
+it("reads source fonts through the backend for the selected tracks", async () => {
+  const discoverSubtitleFonts = vi.fn().mockResolvedValue(["Noto Sans", "Arial"]);
+  const user = userEvent.setup();
+  renderWithBackend(<MediaLibraryProvider><Scan/><SubtitleFormatPage/></MediaLibraryProvider>, { discoverSubtitleFonts });
+
+  await user.click(await screen.findByRole("checkbox", { name: "01.mkv track 4 Signs/Songs" }));
+  await user.selectOptions(screen.getByRole("combobox", { name: "Font replacement mode" }), "specific");
+  await user.click(screen.getByRole("button", { name: "Load fonts from selected tracks" }));
+
+  expect(await screen.findByRole("option", { name: "Noto Sans" })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Original font for entire batch" })).toHaveValue("Noto Sans");
+  expect(discoverSubtitleFonts).toHaveBeenCalledWith(expect.objectContaining({
+    subtitleTrackSelections: [{ filePath: "/media/01.mkv", trackIds: [2] }, { filePath: "/media/02.mkv", trackIds: [2, 3] }]
+  }));
+});
+
 it("keeps timing by default and formats every selected file", async () => {
   localStorage.clear(); sessionStorage.clear();
   const buildMuxPreview = vi.fn((_request: MuxPreviewRequest) => Promise.resolve({ actions: [], noChangeFiles: [], summary: "ready", status: "ready", planId: null, planFingerprint: null, idempotencyKey: null }));

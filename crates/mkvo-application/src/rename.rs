@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use mkvo_domain::{
     EpisodeMetadata, IdempotencyKey, MediaFile, MetadataProvider, OperationKind, OperationPlan,
     PlanConflict, PlanConflictKind, PlanContext, RenamePlan, RenamePlanItem, RenamePlanPayload,
@@ -9,7 +9,10 @@ use mkvo_domain::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{ApplicationError, ApplicationResult, FileAccessState};
+use crate::{
+    ApplicationError, ApplicationResult, FileAccessState,
+    paths::{path_contains, path_key},
+};
 
 pub const DEFAULT_SERIES_TEMPLATE: &str = mkvo_domain::DEFAULT_RENAME_TEMPLATE;
 pub const DEFAULT_MOVIE_TEMPLATE: &str = "{title} ({year})";
@@ -85,11 +88,8 @@ impl RenamePlanner {
                 "rename preview requires at least one file".to_owned(),
             ));
         }
-        if request.expires_in_seconds == 0 {
-            return Err(ApplicationError::InvalidRequest(
-                "rename plan expiration must be positive".to_owned(),
-            ));
-        }
+        let now = Utc::now();
+        let expires_at = crate::plan_expiry(now, request.expires_in_seconds, "rename")?;
 
         let template = if request.template.trim().is_empty() {
             DEFAULT_SERIES_TEMPLATE.to_owned()
@@ -99,7 +99,7 @@ impl RenamePlanner {
         let existing: BTreeSet<_> = request
             .existing_paths
             .iter()
-            .map(|path| portable_path_key(path))
+            .map(|path| path_key(path))
             .collect();
         let mut items = Vec::with_capacity(request.files.len());
         for file in &request.files {
@@ -109,8 +109,12 @@ impl RenamePlanner {
                 .parent()
                 .unwrap_or_else(|| Path::new(""))
                 .join(&new_file_name);
+            let target_key = path_key(&target);
+            let source_key = path_key(&file.path);
+            let unchanged = source_key == target_key;
             let mut conflicts = Vec::new();
-            if request.provider.is_some() && file.provider_match.is_none() && file.episode.is_none() {
+            if request.provider.is_some() && file.provider_match.is_none() && file.episode.is_none()
+            {
                 conflicts.push(PlanConflict::blocking(
                     PlanConflictKind::InvalidSelection,
                     "No provider episode matched this file. Choose the correct season or special before renaming.",
@@ -129,17 +133,14 @@ impl RenamePlanner {
                     Some(target.clone()),
                 ));
             }
-            if portable_path_key(&file.path) == portable_path_key(&target) {
+            if unchanged {
                 conflicts.push(PlanConflict::informational(
                     PlanConflictKind::NoChange,
                     "Source already has the requested name",
                     Some(target.clone()),
                 ));
             }
-            if request.check_existing_files
-                && existing.contains(&portable_path_key(&target))
-                && portable_path_key(&file.path) != portable_path_key(&target)
-            {
+            if request.check_existing_files && !unchanged && existing.contains(&target_key) {
                 conflicts.push(PlanConflict::blocking(
                     PlanConflictKind::ExistingTarget,
                     "Target file already exists",
@@ -150,7 +151,7 @@ impl RenamePlanner {
                 && !request
                     .authorized_roots
                     .iter()
-                    .any(|root| portable_contains(root, &target))
+                    .any(|root| path_contains(root, &target))
             {
                 conflicts.push(PlanConflict::blocking(
                     PlanConflictKind::UnauthorizedPath,
@@ -160,17 +161,14 @@ impl RenamePlanner {
             }
             // A rename needs write access to the source. Catching this during
             // preview turns a mid-apply OS error into a row the user can act on.
-            if let Some(conflict) = access_conflict(
-                request.source_access.get(&portable_path_key(&file.path)),
-                &file.path,
-            ) {
+            if let Some(conflict) =
+                access_conflict(request.source_access.get(&source_key), &file.path)
+            {
                 conflicts.push(conflict);
             }
             if !request.existing_parents.is_empty()
                 && let Some(parent) = target.parent()
-                && !request
-                    .existing_parents
-                    .contains(&portable_path_key(parent))
+                && !request.existing_parents.contains(&path_key(parent))
             {
                 conflicts.push(PlanConflict::blocking(
                     PlanConflictKind::MissingParent,
@@ -189,9 +187,9 @@ impl RenamePlanner {
 
         let mut targets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
-            if portable_path_key(&item.source) != portable_path_key(&item.target) {
+            if path_key(&item.source) != path_key(&item.target) {
                 targets
-                    .entry(portable_path_key(&item.target))
+                    .entry(path_key(&item.target))
                     .or_default()
                     .push(index);
             }
@@ -232,15 +230,13 @@ impl RenamePlanner {
                 .collect(),
             attributes: BTreeMap::new(),
         };
-        let now = Utc::now();
-        let ttl = i64::try_from(request.expires_in_seconds).unwrap_or(i64::MAX);
         OperationPlan::new(
             OperationKind::Rename,
             &request,
             payload,
             context,
             now,
-            now + Duration::seconds(ttl),
+            expires_at,
             request.idempotency_key.clone(),
         )
         .map_err(|error| ApplicationError::Internal(error.to_string()))
@@ -327,8 +323,7 @@ pub fn build_file_name(file: &MediaFile, template: &str) -> String {
         };
     }
 
-    let mut rendered = active.to_owned();
-    for (token, value) in [
+    let replacements = [
         ("{episodeTitle}", tokens.episode_title),
         ("{absolute:000}", format_optional(tokens.absolute, 3)),
         ("{season:00}", format_optional(tokens.season, 2)),
@@ -344,8 +339,19 @@ pub fn build_file_name(file: &MediaFile, template: &str) -> String {
                 .year
                 .map_or_else(String::new, |value| value.to_string()),
         ),
-    ] {
-        rendered = replace_ascii_case_insensitive(&rendered, token, &value);
+    ];
+    let mut rendered = String::with_capacity(active.len());
+    for part in active.split_inclusive('}') {
+        if let Some(open) = part.rfind('{')
+            && let Some((_, value)) = replacements
+                .iter()
+                .find(|(token, _)| part[open..].eq_ignore_ascii_case(token))
+        {
+            rendered.push_str(&part[..open]);
+            rendered.push_str(value);
+        } else {
+            rendered.push_str(part);
+        }
     }
     let stem = sanitize_file_name(&rendered);
     let extension = file.extension();
@@ -504,23 +510,6 @@ fn ordered_regular_episodes(provider_episodes: &[EpisodeMetadata]) -> Vec<&Episo
     ordered
 }
 
-fn replace_ascii_case_insensitive(source: &str, token: &str, replacement: &str) -> String {
-    let mut result = String::with_capacity(source.len());
-    let mut remaining = source;
-    let token_lower = token.to_ascii_lowercase();
-    loop {
-        let lower = remaining.to_ascii_lowercase();
-        let Some(index) = lower.find(&token_lower) else {
-            result.push_str(remaining);
-            break;
-        };
-        result.push_str(&remaining[..index]);
-        result.push_str(replacement);
-        remaining = &remaining[index + token.len()..];
-    }
-    result
-}
-
 fn format_optional(value: Option<u32>, width: usize) -> String {
     value.map_or_else(String::new, |number| {
         if width == 0 {
@@ -539,22 +528,6 @@ fn first_non_blank<const N: usize>(values: [Option<&str>; N]) -> String {
         .map_or_else(String::new, |value| value.trim().to_owned())
 }
 
-/// One path-key definition across planners. The local copy this replaced did
-/// not strip the Windows verbatim prefix, so rename disagreed with the remux
-/// and propedit planners about whether two spellings were the same file.
-fn portable_path_key(path: &Path) -> String {
-    crate::paths::path_key(path)
-}
-
-fn portable_contains(root: &Path, child: &Path) -> bool {
-    let root = portable_path_key(root).trim_end_matches('/').to_owned();
-    let child = portable_path_key(child);
-    child == root
-        || child
-            .strip_prefix(&root)
-            .is_some_and(|tail| tail.starts_with('/'))
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -564,6 +537,16 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn provider_titles_are_inserted_literally() {
+        let mut file = media("episode.mkv", 3);
+        file.episode.as_mut().unwrap().episode_title = Some("All about {season}".into());
+        assert_eq!(
+            build_file_name(&file, "{EPISODEtitle} - {season:00} {unknown}"),
+            "All about {season} - 01 {unknown}.mkv"
+        );
+    }
 
     fn media(path: &str, episode: u32) -> MediaFile {
         MediaFile {
@@ -621,11 +604,15 @@ mod tests {
 
         assert_eq!(matched.len(), 74);
         assert_eq!(
-            matched.first().map(|item| (item.episode.season, item.episode.episode)),
+            matched
+                .first()
+                .map(|item| (item.episode.season, item.episode.episode)),
             Some((1, 1))
         );
         assert_eq!(
-            matched.last().map(|item| (item.episode.season, item.episode.episode)),
+            matched
+                .last()
+                .map(|item| (item.episode.season, item.episode.episode)),
             Some((5, 15))
         );
     }
@@ -1057,7 +1044,7 @@ mod access_conflict_tests {
         let mut plan_request = request(vec![file.clone()]);
         plan_request
             .source_access
-            .insert(portable_path_key(&file.path), FileAccessState::Busy);
+            .insert(path_key(&file.path), FileAccessState::Busy);
 
         let plan = RenamePlanner.build_plan(plan_request).expect("plan");
         assert!(conflict_kinds(&plan).contains(&PlanConflictKind::Busy));
@@ -1071,7 +1058,7 @@ mod access_conflict_tests {
         let mut plan_request = request(vec![file.clone()]);
         plan_request
             .source_access
-            .insert(portable_path_key(&file.path), FileAccessState::ReadOnly);
+            .insert(path_key(&file.path), FileAccessState::ReadOnly);
 
         let plan = RenamePlanner.build_plan(plan_request).expect("plan");
         assert!(conflict_kinds(&plan).contains(&PlanConflictKind::ReadOnly));
@@ -1114,7 +1101,7 @@ mod access_conflict_tests {
         let file = media(r"\\?\C:\media\Show\a.mkv");
         let mut plan_request = request(vec![file]);
         plan_request.source_access.insert(
-            portable_path_key(Path::new(r"C:\media\Show\a.mkv")),
+            path_key(Path::new(r"C:\media\Show\a.mkv")),
             FileAccessState::Busy,
         );
 

@@ -78,6 +78,8 @@ pub fn run() {
             commands::undo_rename_batch,
             commands::clear_rename_batches,
             commands::build_mux_preview,
+            commands::discover_subtitle_fonts,
+            commands::attachment_font_usage,
             commands::apply_mux_preview,
             commands::get_operation_job,
             commands::cancel_operation_job,

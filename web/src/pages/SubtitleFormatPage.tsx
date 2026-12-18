@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 
-import { buildMuxPreview, getWebSettings, saveWebSettings, startMuxApply, type MuxPreviewRequest, type MuxPreviewResponse } from "../api";
+import { buildMuxPreview, discoverSubtitleFonts, getWebSettings, saveWebSettings, startMuxApply, type MuxPreviewRequest, type MuxPreviewResponse } from "../api";
+import { mediaPathKey as pathKey, sameMediaPath as samePath } from "../lib/mediaPaths";
 import { FileName } from "../components/FileName";
 import { PreviewSummaryModal } from "../components/PreviewSummaryModal";
 import { SectionHeader } from "../components/SectionHeader";
@@ -168,11 +169,7 @@ export function SubtitleFormatPage() {
   async function loadSourceFonts() {
     setLoadingSourceFonts(true);
     try {
-      const response = await fetch("/api/subtitles/fonts", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request())
-      });
-      if (!response.ok) throw new Error("Subtitle fonts could not be read. Check your connection and selected tracks.");
-      const fonts: string[] = await response.json();
+      const fonts = await discoverSubtitleFonts(request());
       setAvailableSourceFonts(fonts);
       if (!fonts.includes(sourceFont)) setSourceFont(fonts[0] ?? "");
       setStatus(fonts.length ? `Found ${fonts.length} font families across the selected subtitle tracks.` : "No ASS/SSA fonts found in the selected tracks. SRT does not define fonts.");
@@ -295,8 +292,6 @@ function BatchTrackCheckbox({ trackId, available, selected, onChange }: { trackI
 function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { return <label className="block"><span className="text-xs font-semibold text-muted">{label}</span><span className="mt-1.5 flex h-9 overflow-hidden rounded-md border border-border bg-input"><input aria-label={label} type="color" value={value} onChange={(event) => onChange(event.target.value.toUpperCase())} className="h-full w-11 border-0 bg-transparent p-1"/><input aria-label={`${label} hex`} value={value} onChange={(event) => onChange(event.target.value.toUpperCase())} className="min-w-0 flex-1 bg-transparent px-2 text-xs"/></span></label>; }
 function isEditableSubtitle(track: { type: string; codec: string }) { const codec = track.codec.toLowerCase(); return ["subtitle", "subtitles"].includes(track.type.toLowerCase()) && (codec.includes("substation") || codec.includes("subrip") || codec === "ass" || codec === "ssa" || codec === "srt"); }
 function isSrtSubtitle(track: { codec: string }) { const codec = track.codec.toLowerCase(); return codec.includes("subrip") || codec === "srt"; }
-function samePath(left: string, right: string) { return left.replace(/\\/g, "/").toLowerCase() === right.replace(/\\/g, "/").toLowerCase(); }
-function pathKey(path: string) { return path.replace(/\\/g, "/").toLowerCase(); }
 function fontDto(font: SubtitleFont) { return { id: font.id, family: font.family, fileName: font.fileName, dataBase64: font.dataBase64 ?? "" }; }
 function uniqueFonts(fonts: SubtitleFont[]) { return [...new Map(fonts.map((font) => [font.id, font])).values()]; }
 function formatOffset(offset: number) { const format = (millis: number) => { const value = Math.max(0, millis); return `${String(Math.floor(value / 3_600_000)).padStart(2, "0")}:${String(Math.floor(value / 60_000) % 60).padStart(2, "0")}:${String(Math.floor(value / 1000) % 60).padStart(2, "0")}.${String(value % 1000).padStart(3, "0")}`; }; return { start: format(72_000 + offset), end: format(75_000 + offset) }; }

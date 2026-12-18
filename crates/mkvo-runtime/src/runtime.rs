@@ -141,8 +141,7 @@ pub struct StartupRecoveryReport {
     pub items: Vec<StartupRecoveryItem>,
     #[serde(default)]
     pub orphan_journals: Vec<OrphanJournalItem>,
-    /// The current journal port supports lookup by idempotency key, not global
-    /// enumeration; orphan journals without a job row cannot be discovered.
+    /// Whether the configured journal adapter can enumerate orphan records.
     pub journal_enumeration_supported: bool,
     #[serde(default)]
     pub limitations: Vec<String>,
@@ -1002,15 +1001,15 @@ mod library_root_tests {
         let record = mkvo_application::JournalRecord {
             idempotency_key: IdempotencyKey::parse("orphan-journal").unwrap(),
             plan_id: mkvo_domain::PlanId::new(),
-            step: 1,
+            step: 0,
             status: JournalStatus::Running,
             resources: Vec::new(),
             items: vec![mkvo_application::JournalItemOutcome {
                 key: "episode.mkv".to_owned(),
-                status: mkvo_application::JournalItemStatus::Completed,
+                status: mkvo_application::JournalItemStatus::Pending,
                 detail: None,
             }],
-            detail: Some("process stopped after mutation".to_owned()),
+            detail: Some("process stopped before the first checkpoint".to_owned()),
             updated_utc: Utc::now(),
         };
         host.runtime
@@ -1325,6 +1324,29 @@ mod tests {
             state.selected_display_paths(),
             vec!["/media/a.mkv".to_owned(), "/media/b.mkv".to_owned()]
         );
+    }
+
+    #[test]
+    fn an_older_scan_cannot_overwrite_the_current_working_set() {
+        let mut state = CurrentScanState {
+            generation: 2,
+            ..CurrentScanState::default()
+        };
+        state.complete_scan(
+            2,
+            mkvo_application::ScanOutcome {
+                files: vec![media_at("/media/current.mkv")],
+                ..Default::default()
+            },
+        );
+        state.complete_scan(
+            1,
+            mkvo_application::ScanOutcome {
+                files: vec![media_at("/media/old.mkv")],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.selected_display_paths(), ["/media/current.mkv"]);
     }
 
     #[test]

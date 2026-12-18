@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use mkvo_application::{
-    parse_episode_number, parse_season_episode, try_match_absolute_episode,
-};
+use mkvo_application::{parse_episode_number, parse_season_episode, try_match_absolute_episode};
 use mkvo_contracts::RenameScopeRow;
 use mkvo_domain::{EpisodeMetadata, ExternalSubtitle, RemuxMode, RemuxPlanItem, TrackKind};
 
@@ -72,28 +70,78 @@ pub(super) fn match_episode_for_file<'a>(
         .find(|episode| episode.id == absolute.episode.id)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RenameEpisodeMatch<'a> {
+    pub episode: &'a EpisodeMetadata,
+    pub by_database_order: bool,
+}
+
 /// Files arrive in natural filename order. Reserve automatic matches before
 /// assigning unmatched files to the remaining episodes in the selected scope.
 pub(super) fn scoped_episode_matches<'a>(
     names: &[String],
     episodes: &'a [EpisodeMetadata],
     seasons: &BTreeSet<u32>,
-) -> Vec<Option<&'a EpisodeMetadata>> {
-    let mut matches = names.iter()
-        .map(|name| match_episode_for_file(name, episodes, seasons))
+) -> Vec<Option<RenameEpisodeMatch<'a>>> {
+    let candidates = names
+        .iter()
+        .map(|name| {
+            (
+                parse_season_episode(name).is_some(),
+                match_episode_for_file(name, episodes, seasons),
+            )
+        })
         .collect::<Vec<_>>();
-    let used = matches.iter().flatten().map(|episode| (episode.season, episode.episode))
-        .collect::<BTreeSet<_>>();
-    let mut remaining = episodes.iter()
-        .filter(|episode| (if seasons.is_empty() { episode.season > 0 } else { seasons.contains(&episode.season) })
-            && !used.contains(&(episode.season, episode.episode)))
+    let mut matches = vec![None; names.len()];
+    let mut used = BTreeSet::new();
+    // An explicit season/episode match wins over a filename that only exposes
+    // an episode number. Extra files for the same slot are left for review.
+    for explicit in [true, false] {
+        for (matched, &(has_season, candidate)) in matches.iter_mut().zip(&candidates) {
+            if has_season == explicit
+                && let Some(episode) = candidate
+                && used.insert((episode.season, episode.episode))
+            {
+                *matched = Some(RenameEpisodeMatch {
+                    episode,
+                    by_database_order: false,
+                });
+            }
+        }
+    }
+    let has_regular_episodes = episodes.iter().any(|episode| episode.season > 0);
+    let mut remaining = episodes
+        .iter()
+        .filter(|episode| {
+            (if seasons.is_empty() {
+                !has_regular_episodes || episode.season > 0
+            } else {
+                seasons.contains(&episode.season)
+            }) && !used.contains(&(episode.season, episode.episode))
+        })
         .collect::<Vec<_>>();
-    remaining.sort_by_key(|episode| (episode.season, episode.episode));
+    remaining.sort_by_key(|episode| {
+        (
+            episode.season,
+            episode.episode,
+            episode.aired_at.is_none(),
+            episode.aired_at,
+            episode.id.as_str(),
+        )
+    });
     remaining.dedup_by_key(|episode| (episode.season, episode.episode));
+    // Keep database numbering as the order when dates are incomplete. A
+    // partial set of dates can't reliably position the undated episodes.
+    if remaining.iter().all(|episode| episode.aired_at.is_some()) {
+        remaining.sort_by_key(|episode| episode.aired_at);
+    }
     let mut remaining = remaining.into_iter();
-    for matched in &mut matches {
-        if matched.is_none() {
-            *matched = remaining.next();
+    for (matched, (_, candidate)) in matches.iter_mut().zip(candidates) {
+        if candidate.is_none() {
+            *matched = remaining.next().map(|episode| RenameEpisodeMatch {
+                episode,
+                by_database_order: true,
+            });
         }
     }
     matches
@@ -109,22 +157,34 @@ pub(super) fn scoped_episode_matches<'a>(
 pub(super) fn rename_episode_number(file_name: &str) -> Option<u32> {
     parse_episode_number(file_name).or_else(|| {
         let stem = Path::new(file_name).file_stem()?.to_string_lossy();
-        let suffix = stem.split(" - ").skip(1).find_map(|part| {
-            let part = part.trim();
-            let end = part.find(|character: char| !character.is_ascii_digit()).unwrap_or(part.len());
-            let number = &part[..end];
-            let tail = part[end..].trim();
-            (!number.is_empty() && (tail.is_empty() || tail.starts_with('[')))
-                .then_some(number)
-        }).or_else(|| {
-            // Fansub releases also use "Series 01 [quality] [checksum]".
-            // Read the final token before the first trailing metadata block,
-            // while ignoring a leading release-group block.
-            let title = if stem.starts_with('[') { stem.split_once(']')?.1.trim() } else { &stem };
-            let title = title.split('[').next()?.trim();
-            let token = title.split_whitespace().last()?;
-            token.bytes().all(|byte| byte.is_ascii_digit()).then_some(token)
-        })?;
+        let suffix = stem
+            .split(" - ")
+            .skip(1)
+            .find_map(|part| {
+                let part = part.trim();
+                let end = part
+                    .find(|character: char| !character.is_ascii_digit())
+                    .unwrap_or(part.len());
+                let number = &part[..end];
+                let tail = part[end..].trim();
+                (!number.is_empty() && (tail.is_empty() || tail.starts_with('['))).then_some(number)
+            })
+            .or_else(|| {
+                // Fansub releases also use "Series 01 [quality] [checksum]".
+                // Read the final token before the first trailing metadata block,
+                // while ignoring a leading release-group block.
+                let title = if stem.starts_with('[') {
+                    stem.split_once(']')?.1.trim()
+                } else {
+                    &stem
+                };
+                let title = title.split('[').next()?.trim();
+                let token = title.split_whitespace().last()?;
+                token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then_some(token)
+            })?;
         (!suffix.is_empty()
             && suffix.len() <= 4
             && suffix.bytes().all(|byte| byte.is_ascii_digit()))
@@ -172,15 +232,28 @@ pub(super) fn remux_description(item: &RemuxPlanItem) -> String {
         ),
         RemuxMode::ConvertToMkv => "Losslessly copy streams into MKV".to_owned(),
         RemuxMode::Remux if !item.subtitle_transforms.is_empty() => {
-            let converted = item.subtitle_transforms.iter().filter(|track| track.source_format.eq_ignore_ascii_case("srt")).count();
+            let converted = item
+                .subtitle_transforms
+                .iter()
+                .filter(|track| track.source_format.eq_ignore_ascii_case("srt"))
+                .count();
             if converted > 0 {
-                format!("Format {} text subtitle track(s), converting {converted} SRT track(s) to ASS", item.subtitle_transforms.len())
+                format!(
+                    "Format {} text subtitle track(s), converting {converted} SRT track(s) to ASS",
+                    item.subtitle_transforms.len()
+                )
             } else {
-                format!("Restyle {} ASS/SSA subtitle track(s)", item.subtitle_transforms.len())
+                format!(
+                    "Restyle {} ASS/SSA subtitle track(s)",
+                    item.subtitle_transforms.len()
+                )
             }
         }
         RemuxMode::Remux if !item.track_order_ids.is_empty() => {
-            format!("Reorder {} track(s) to match the template", item.track_order_ids.len())
+            format!(
+                "Reorder {} track(s) to match the template",
+                item.track_order_ids.len()
+            )
         }
         RemuxMode::Remux => format!("Keep {} selected track(s)", item.selected_track_ids.len()),
     };
@@ -214,9 +287,11 @@ fn external_subtitle_list(subtitles: &[ExternalSubtitle]) -> String {
                 details.push("forced".to_owned());
             }
 
-            let suffix = (!details.is_empty())
-                .then(|| format!(" ({})", details.join(" · ")))
-                .unwrap_or_default();
+            let suffix = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join(" · "))
+            };
             format!("• {}{suffix}", file_name(&subtitle.path))
         })
         .collect::<Vec<_>>()
@@ -232,14 +307,7 @@ pub(super) fn redacted_remux_command(item: &RemuxPlanItem) -> String {
 }
 
 pub(super) fn same_path(left: &Path, right: &Path) -> bool {
-    path_key(&left.to_string_lossy()) == path_key(&right.to_string_lossy())
-}
-
-pub(super) fn path_key(value: &str) -> String {
-    value
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    mkvo_application::paths::path_key(left) == mkvo_application::paths::path_key(right)
 }
 
 pub(super) fn file_name(path: &Path) -> String {
@@ -264,30 +332,68 @@ mod tests {
 
     #[test]
     fn generic_fallback_uses_provider_order_without_an_exact_file_count() {
-        let episodes = vec![episode(0, 1, "Special"), episode(1, 2, "Second"), episode(1, 1, "First"), episode(2, 1, "Third")];
+        let episodes = vec![
+            episode(0, 1, "Special"),
+            episode(1, 2, "Second"),
+            episode(1, 1, "First"),
+            episode(2, 1, "Third"),
+        ];
         let names = ["Unknown A.mkv", "Unknown B.mkv"].map(str::to_owned);
         let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::new());
-        assert_eq!(matches.iter().map(|matched| matched.map(|e| (e.season, e.episode))).collect::<Vec<_>>(),
-            vec![Some((1, 1)), Some((1, 2))]);
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.map(|m| (m.episode.season, m.episode.episode)))
+                .collect::<Vec<_>>(),
+            vec![Some((1, 1)), Some((1, 2))]
+        );
     }
 
     #[test]
     fn specials_fall_back_to_selected_season_order_without_an_exact_count() {
-        let episodes = vec![episode(1, 1, "Regular"), episode(0, 3, "Third"),
-            episode(0, 1, "First"), episode(0, 2, "Second"), episode(0, 4, "Fourth")];
+        let episodes = vec![
+            episode(1, 1, "Regular"),
+            episode(0, 3, "Third"),
+            episode(0, 1, "First"),
+            episode(0, 2, "Second"),
+            episode(0, 4, "Fourth"),
+        ];
         let names = ["Special A.mkv", "Special B.mkv", "Special C.mkv"].map(str::to_owned);
         let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::from([0]));
-        assert_eq!(matches.iter().map(|matched| matched.map(|e| (e.season, e.episode))).collect::<Vec<_>>(),
-            vec![Some((0, 1)), Some((0, 2)), Some((0, 3))]);
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.map(|m| (m.episode.season, m.episode.episode)))
+                .collect::<Vec<_>>(),
+            vec![Some((0, 1)), Some((0, 2)), Some((0, 3))]
+        );
+    }
+
+    #[test]
+    fn all_episodes_falls_back_to_specials_when_they_are_the_only_episodes() {
+        let episodes = [episode(0, 2, "Second"), episode(0, 1, "First")];
+        let names = ["Special A.mkv", "Special B.mkv"].map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::new());
+        assert_eq!(matches[0].unwrap().episode.episode, 1);
+        assert_eq!(matches[1].unwrap().episode.episode, 2);
     }
 
     #[test]
     fn ordered_fallback_reserves_automatic_matches_and_stays_in_scope() {
-        let episodes = vec![episode(0, 1, "First"), episode(0, 2, "Second"), episode(1, 1, "Regular")];
+        let episodes = vec![
+            episode(0, 1, "First"),
+            episode(0, 2, "Second"),
+            episode(1, 1, "Regular"),
+        ];
         let names = ["Special A.mkv", "Series S00E01.mkv", "Special B.mkv"].map(str::to_owned);
         let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::from([0]));
-        assert_eq!(matches.iter().map(|matched| matched.map(|e| (e.season, e.episode))).collect::<Vec<_>>(),
-            vec![Some((0, 2)), Some((0, 1)), None]);
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.map(|m| (m.episode.season, m.episode.episode)))
+                .collect::<Vec<_>>(),
+            vec![Some((0, 2)), Some((0, 1)), None]
+        );
     }
 
     #[test]
@@ -304,14 +410,81 @@ mod tests {
     }
 
     #[test]
+    fn database_order_uses_air_dates_and_only_available_slots_in_scope() {
+        let dated = |season, number, day| EpisodeMetadata {
+            aired_at: chrono::NaiveDate::from_ymd_opt(2025, 1, day),
+            ..episode(season, number, "Episode")
+        };
+        let episodes = [
+            dated(2, 2, 20),
+            dated(2, 3, 10),
+            dated(1, 1, 1),
+            dated(2, 1, 15),
+            dated(2, 3, 11),
+        ];
+        let names = [
+            "Unlabelled A.mkv",
+            "Known S02E01.mkv",
+            "Outside scope S08E01.mkv",
+            "Unlabelled B.mkv",
+        ]
+        .map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::from([2]));
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.map(|m| (m.episode.episode, m.by_database_order)))
+                .collect::<Vec<_>>(),
+            vec![Some((3, true)), Some((1, false)), Some((2, true)), None]
+        );
+    }
+
+    #[test]
+    fn incomplete_dates_keep_season_and_episode_order() {
+        let episodes = [
+            EpisodeMetadata {
+                aired_at: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
+                ..episode(2, 1, "Early date")
+            },
+            episode(1, 1, "No date"),
+        ];
+        let names = ["Unknown A.mkv", "Unknown B.mkv"].map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::new());
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.map(|m| m.episode.season))
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2)]
+        );
+    }
+
+    #[test]
+    fn duplicate_filename_matches_do_not_take_another_episodes_slot() {
+        let episodes = [episode(1, 1, "First"), episode(1, 2, "Second")];
+        let names = ["Episode 1.mkv", "Explicit S01E01.mkv", "Unknown.mkv"].map(str::to_owned);
+        let matches = scoped_episode_matches(&names, &episodes, &BTreeSet::from([1]));
+        assert!(matches[0].is_none());
+        assert_eq!(matches[1].unwrap().episode.episode, 1);
+        assert_eq!(matches[2].unwrap().episode.episode, 2);
+        assert!(matches[2].unwrap().by_database_order);
+    }
+
+    #[test]
+    fn an_unmatched_long_episode_number_is_not_truncated_into_a_direct_match() {
+        let episodes = [episode(1, 1, "First"), episode(1, 123, "Later")];
+        let names = ["Old S01E1234.mkv".to_owned()];
+        let matched = scoped_episode_matches(&names, &episodes, &BTreeSet::from([1]))[0].unwrap();
+        assert_eq!(matched.episode.episode, 1);
+        assert!(matched.by_database_order);
+    }
+
+    #[test]
     fn episode_only_filename_must_be_unambiguous_in_scope() {
         let episodes = vec![episode(1, 1, "Pilot"), episode(6, 1, "Essential")];
-        let release_order = match_episode_for_file(
-            "Superstore - Episode 1.mkv",
-            &episodes,
-            &BTreeSet::new(),
-        )
-        .expect("first regular episode by release order");
+        let release_order =
+            match_episode_for_file("Superstore - Episode 1.mkv", &episodes, &BTreeSet::new())
+                .expect("first regular episode by release order");
         assert_eq!((release_order.season, release_order.episode), (1, 1));
 
         let selected = BTreeSet::from([6]);
@@ -329,12 +502,8 @@ mod tests {
             episode(1, 1, "First"),
         ];
 
-        let matched = match_episode_for_file(
-            "Example Show - 3.mkv",
-            &episodes,
-            &BTreeSet::new(),
-        )
-        .expect("third regular episode");
+        let matched = match_episode_for_file("Example Show - 3.mkv", &episodes, &BTreeSet::new())
+            .expect("third regular episode");
 
         assert_eq!((matched.season, matched.episode), (2, 1));
         assert_eq!(matched.title, "Third");
@@ -344,12 +513,9 @@ mod tests {
     fn explicit_season_episode_still_wins_over_release_order() {
         let episodes = vec![episode(1, 1, "First"), episode(2, 1, "Second season")];
 
-        let matched = match_episode_for_file(
-            "Example Show - S02E01.mkv",
-            &episodes,
-            &BTreeSet::new(),
-        )
-        .expect("explicit season match");
+        let matched =
+            match_episode_for_file("Example Show - S02E01.mkv", &episodes, &BTreeSet::new())
+                .expect("explicit season match");
 
         assert_eq!((matched.season, matched.episode), (2, 1));
     }
@@ -360,10 +526,23 @@ mod tests {
             rename_episode_number("[Anime Time] My Hero Academia - 55.mkv"),
             Some(55)
         );
-        assert_eq!(rename_episode_number("[sam] Ascendance of a Bookworm - 01 [BD 1080p FLAC] [BD4D712C] - SE.mkv"), Some(1));
+        assert_eq!(
+            rename_episode_number(
+                "[sam] Ascendance of a Bookworm - 01 [BD 1080p FLAC] [BD4D712C] - SE.mkv"
+            ),
+            Some(1)
+        );
         assert_eq!(rename_episode_number("Example Show - 20240.mkv"), None);
-        assert_eq!(rename_episode_number("[Asakura] Tensei Shitara Slime Datta Ken 01 [BDRip 1920x1080 x265 10bit FLAC] [DA6CE52F].mkv"), Some(1));
-        assert_eq!(rename_episode_number("[Asakura] Tensei Shitara Slime Datta Ken 24.5 [BDRip].mkv"), None);
+        assert_eq!(
+            rename_episode_number(
+                "[Asakura] Tensei Shitara Slime Datta Ken 01 [BDRip 1920x1080 x265 10bit FLAC] [DA6CE52F].mkv"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            rename_episode_number("[Asakura] Tensei Shitara Slime Datta Ken 24.5 [BDRip].mkv"),
+            None
+        );
         assert_eq!(rename_episode_number("Example Show 55.mkv"), Some(55));
     }
 

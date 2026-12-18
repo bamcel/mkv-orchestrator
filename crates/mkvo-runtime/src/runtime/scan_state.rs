@@ -20,6 +20,7 @@ pub(super) struct ScanResultState {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CurrentScanState {
+    pub(super) generation: u64,
     pub(super) updated_utc: Option<DateTime<Utc>>,
     pub(super) files: Vec<MediaFile>,
     pub(super) summary: ScanSummary,
@@ -28,6 +29,13 @@ pub(super) struct CurrentScanState {
 }
 
 impl CurrentScanState {
+    pub(super) fn complete_scan(&mut self, generation: u64, scan: ScanOutcome) {
+        if generation == self.generation {
+            self.updated_utc = Some(Utc::now());
+            self.apply_scan(scan.files, scan.summary);
+        }
+    }
+
     /// Replace the working set after a scan, selecting every file the first
     /// time a working set is populated. Later rescans preserve an explicit
     /// user selection, including a deliberate empty selection.
@@ -47,12 +55,14 @@ impl CurrentScanState {
     }
 
     /// Move the authoritative working set and selection with completed renames.
-    pub(super) fn apply_renames(&mut self, renames: &[(PathBuf, PathBuf)]) {
+    pub(super) fn apply_renames(&mut self, renames: &[(PathBuf, PathBuf)]) -> bool {
+        let mut changed = false;
         for (source, target) in renames {
             let source_key = mkvo_application::paths::path_key(source);
             for file in &mut self.files {
                 if mkvo_application::paths::path_key(&file.path) == source_key {
                     file.path = target.clone();
+                    changed = true;
                 }
             }
             if self.selected.remove(&source_key) {
@@ -60,7 +70,10 @@ impl CurrentScanState {
                     .insert(mkvo_application::paths::path_key(target));
             }
         }
-        self.files.sort_by(|left, right| left.path.cmp(&right.path));
+        if changed {
+            self.files.sort_by(|left, right| left.path.cmp(&right.path));
+        }
+        changed
     }
 
     pub(super) fn reconcile_selection(&mut self) {

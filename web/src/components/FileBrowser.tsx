@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 
 import { browseFileSystem, FileSystemEntry } from "../api";
+import { sameMediaPath as samePath } from "../lib/mediaPaths";
 
 export type FileBrowserRoot = {
   name: string;
@@ -49,11 +50,6 @@ type FileBrowserProps = {
 
 type SortColumn = "name" | "modified" | "type" | "size";
 type SortDirection = "asc" | "desc";
-
-/** Compare paths the way the host does: separators and case do not distinguish. */
-function samePath(left: string, right: string): boolean {
-  return left.replace(/\\/g, "/").toLowerCase() === right.replace(/\\/g, "/").toLowerCase();
-}
 
 function parentOf(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, "");

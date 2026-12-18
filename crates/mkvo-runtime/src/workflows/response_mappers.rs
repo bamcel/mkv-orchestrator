@@ -1,3 +1,6 @@
+use std::{collections::BTreeSet, path::PathBuf};
+
+use mkvo_application::paths::path_key;
 use mkvo_contracts::{
     PropEditActionRow, PropEditNoChangeRow, PropEditSkippedRow, RenameApplyResponse,
     RenamePreviewRow, RenameScopeRow,
@@ -18,6 +21,7 @@ pub(super) fn rename_preview_response(
     scopes: Vec<RenameScopeRow>,
     key: IdempotencyKey,
     files: &[MediaFile],
+    database_order_paths: &BTreeSet<PathBuf>,
 ) -> RenamePreviewResponse {
     let items: Vec<_> = plan
         .payload
@@ -28,13 +32,20 @@ pub(super) fn rename_preview_response(
                 .iter()
                 .find(|file| file.path == item.source)
                 .and_then(|file| file.episode.as_ref());
+            let by_database_order = database_order_paths.contains(&item.source);
             let (detected, episode_name) =
-                rename_episode_details(&file_name(&item.source), episode);
+                rename_episode_details(&file_name(&item.source), episode, by_database_order);
             let no_change = same_path(&item.source, &item.target);
-            let status = item
-                .conflicts
-                .first()
-                .map_or_else(|| "Ready".to_owned(), |conflict| conflict.message.clone());
+            let status = item.conflicts.first().map_or_else(
+                || {
+                    if by_database_order {
+                        "Ready (database order)".to_owned()
+                    } else {
+                        "Ready".to_owned()
+                    }
+                },
+                |conflict| conflict.message.clone(),
+            );
             RenamePreviewRow {
                 selected: item.can_apply(),
                 source_path: display_path(&item.source),
@@ -43,11 +54,15 @@ pub(super) fn rename_preview_response(
                 episode_name,
                 new_file_name: item.new_file_name.clone(),
                 confidence: if item.can_apply() {
-                    "High".to_owned()
+                    if by_database_order {
+                        "Review".to_owned()
+                    } else {
+                        "High".to_owned()
+                    }
                 } else {
                     String::new()
                 },
-                status: if no_change {
+                status: if no_change && !item.conflicts.iter().any(|conflict| conflict.blocking) {
                     "No change".to_owned()
                 } else {
                     status
@@ -68,9 +83,18 @@ pub(super) fn rename_preview_response(
     }
 }
 
-fn rename_episode_details(name: &str, episode: Option<&EpisodeIdentity>) -> (String, String) {
+fn rename_episode_details(
+    name: &str,
+    episode: Option<&EpisodeIdentity>,
+    by_database_order: bool,
+) -> (String, String) {
     let detected = if episode.is_some_and(|episode| episode.is_movie) {
         "Movie".to_owned()
+    } else if by_database_order
+        && let Some((season, number)) =
+            episode.and_then(|episode| episode.season.zip(episode.episode))
+    {
+        format!("Database order → S{season:02}E{number:02}")
     } else if let Some((season, number)) = mkvo_application::parse_season_episode(name) {
         format!("S{season:02}E{number:02}")
     } else if let Some(number) = rename_episode_number(name) {
@@ -80,10 +104,6 @@ fn rename_episode_details(name: &str, episode: Option<&EpisodeIdentity>) -> (Str
             }
             None => format!("Episode {number}"),
         }
-    } else if let Some((season, number)) =
-        episode.and_then(|episode| episode.season.zip(episode.episode))
-    {
-        format!("Database order → S{season:02}E{number:02}")
     } else {
         "Not detected".to_owned()
     };
@@ -96,43 +116,37 @@ fn rename_episode_details(name: &str, episode: Option<&EpisodeIdentity>) -> (Str
     (detected, title)
 }
 
-pub(super) fn rename_apply_response(plan: &RenamePlan, replay: bool) -> RenameApplyResponse {
+pub(super) fn rename_apply_response(
+    plan: &RenamePlan,
+    renamed_paths: &BTreeSet<String>,
+    replay: bool,
+) -> RenameApplyResponse {
     let items = plan
         .payload
         .items
         .iter()
-        .map(|item| RenamePreviewRow {
-            // Applying consumes the selection. Leaving completed rows selected
-            // makes the Rename page look as though the old preview is still
-            // waiting to run.
-            selected: false,
-            source_path: display_path(if item.can_apply() {
+        .map(|item| {
+            let was_renamed = renamed_paths.contains(&path_key(&item.source));
+            let current_path = if was_renamed {
                 &item.target
             } else {
                 &item.source
-            }),
-            // Once the move succeeds, the target is the current file. The old
-            // mapping combined the target path with the source file name,
-            // leaving the Rename page visually stuck on its pre-apply state.
-            current_file_name: file_name(if item.can_apply() {
-                &item.target
-            } else {
-                &item.source
-            }),
-            detected: String::new(),
-            episode_name: String::new(),
-            new_file_name: item.new_file_name.clone(),
-            confidence: String::new(),
-            status: if item.can_apply() {
-                "Renamed".to_owned()
-            } else {
-                "Skipped".to_owned()
-            },
-            can_apply: false,
+            };
+            RenamePreviewRow {
+                selected: false,
+                source_path: display_path(current_path),
+                current_file_name: file_name(current_path),
+                detected: String::new(),
+                episode_name: String::new(),
+                new_file_name: item.new_file_name.clone(),
+                confidence: String::new(),
+                status: if was_renamed { "Renamed" } else { "Skipped" }.to_owned(),
+                can_apply: false,
+            }
         })
         .collect();
-    let renamed = plan.payload.rename_count();
-    let skipped = plan.payload.skip_count();
+    let renamed = renamed_paths.len();
+    let skipped = plan.payload.items.len() - renamed;
     let replay_label = if replay { " (idempotent replay)" } else { "" };
     RenameApplyResponse {
         items,
@@ -205,7 +219,8 @@ pub(super) fn propedit_preview_response(plan: &PropertyEditPlan) -> PropEditPrev
                     |value| value.message.clone(),
                 ),
             };
-            if item.mutations.is_empty() {
+            if item.mutations.is_empty() && !item.conflicts.iter().any(|conflict| conflict.blocking)
+            {
                 no_change.push(PropEditNoChangeRow {
                     file_path: row.file_path,
                     file_name: row.file_name,
@@ -257,11 +272,15 @@ mod tests {
             is_movie: false,
         };
         assert_eq!(
-            super::rename_episode_details("Tower of God - S01E01 - Ball.mkv", Some(&episode)),
+            super::rename_episode_details(
+                "Tower of God - S01E01 - Ball.mkv",
+                Some(&episode),
+                false
+            ),
             ("S01E01".into(), "BALL".into())
         );
         assert_eq!(
-            super::rename_episode_details("Tower of God - S02E01.mkv", None),
+            super::rename_episode_details("Tower of God - S02E01.mkv", None, false),
             ("S02E01".into(), "-".into())
         );
         let release_order_episode = mkvo_domain::EpisodeIdentity {
@@ -273,7 +292,8 @@ mod tests {
         assert_eq!(
             super::rename_episode_details(
                 "[Anime Time] My Hero Academia - 55.mkv",
-                Some(&release_order_episode)
+                Some(&release_order_episode),
+                false,
             ),
             (
                 "Episode 55 → S03E17".into(),
@@ -281,11 +301,19 @@ mod tests {
             )
         );
         assert_eq!(
-            super::rename_episode_details("unmatched.mkv", None),
+            super::rename_episode_details("unmatched.mkv", None, false),
             ("Not detected".into(), "-".into())
         );
         assert_eq!(
-            super::rename_episode_details("Different Local Title [BD 1080p].mkv", Some(&episode)),
+            super::rename_episode_details(
+                "Different Local Title [BD 1080p].mkv",
+                Some(&episode),
+                true
+            ),
+            ("Database order → S01E01".into(), "BALL".into())
+        );
+        assert_eq!(
+            super::rename_episode_details("Old S08E01.mkv", Some(&episode), true),
             ("Database order → S01E01".into(), "BALL".into())
         );
         let movie = mkvo_domain::EpisodeIdentity {
@@ -293,7 +321,7 @@ mod tests {
             ..episode
         };
         assert_eq!(
-            super::rename_episode_details("Movie.mkv", Some(&movie)),
+            super::rename_episode_details("Movie.mkv", Some(&movie), false),
             ("Movie".into(), "-".into())
         );
     }
@@ -330,7 +358,8 @@ mod tests {
         )
         .expect("valid rename plan");
 
-        let response = rename_apply_response(&plan, false);
+        let selected = [super::path_key(&plan.payload.items[0].source)].into();
+        let response = rename_apply_response(&plan, &selected, false);
         let row = &response.items[0];
 
         assert_eq!(row.current_file_name, "new-name.mkv");

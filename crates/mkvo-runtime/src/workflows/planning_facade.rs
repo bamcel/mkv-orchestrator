@@ -33,7 +33,8 @@ impl MkvoRuntime {
         &self,
         request: PropEditPreviewRequest,
     ) -> RuntimeResult<PropEditPreviewResponse> {
-        self.build_propedit_preview_impl(request).await
+        self.build_propedit_preview_with_all_track_edits(request, Vec::new())
+            .await
     }
 
     pub async fn run_library_audit(

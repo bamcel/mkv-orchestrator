@@ -184,6 +184,14 @@ export class TauriBackendClient implements BackendClient {
     return this.invoke<OperationJobResponse>("apply_mux_preview", { request }, "OperationJobResponse");
   }
 
+  discoverSubtitleFonts(request: MuxPreviewRequest): Promise<string[]> {
+    return this.invoke("discover_subtitle_fonts", { request });
+  }
+
+  getAttachmentFontUsage(filePath: string): Promise<Record<string, string>> {
+    return this.invoke("attachment_font_usage", { request: { filePath } });
+  }
+
   getOperationJob(id: string): Promise<OperationJobResponse> {
     return this.invoke<OperationJobResponse>("get_operation_job", { id }, "OperationJobResponse");
   }

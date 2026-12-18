@@ -349,13 +349,14 @@ impl MediaServerClient for MediaServerDiscoveryClient {
                 parse_plex_items(&items_xml, server.kind)?
             }
         };
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|item| seen.insert(item.id.clone()));
         items.sort_by(|left, right| {
             left.title
                 .to_ascii_lowercase()
                 .cmp(&right.title.to_ascii_lowercase())
                 .then_with(|| left.id.cmp(&right.id))
         });
-        items.dedup_by(|left, right| left.id == right.id);
         Ok(items)
     }
 
@@ -371,23 +372,36 @@ impl MediaServerClient for MediaServerDiscoveryClient {
             }
             MediaServerKind::Plex => format!("library/metadata/{item_id}/thumb"),
         };
-        let response = self.get(server, &relative, &cancellation).await?;
+        let mut response = self.get(server, &relative, &cancellation).await?;
+        const MAX_ARTWORK_SIZE: usize = 10 * 1024 * 1024;
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("image/jpeg")
             .to_owned();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| invalid(server.kind, error))?
-            .to_vec();
-        if bytes.len() > 10 * 1024 * 1024 {
-            return Err(MediaServerError::InvalidResponse {
-                kind: server.kind,
-                message: "poster image exceeded the 10 MiB limit".to_owned(),
-            });
+        let size_error = || MediaServerError::InvalidResponse {
+            kind: server.kind,
+            message: "poster image exceeded the 10 MiB limit".to_owned(),
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_ARTWORK_SIZE as u64)
+        {
+            return Err(size_error());
+        }
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(MediaServerError::Cancelled(server.kind)),
+                chunk = response.chunk() => chunk.map_err(|error| invalid(server.kind, error))?,
+            };
+            let Some(chunk) = chunk else { break };
+            if chunk.len() > MAX_ARTWORK_SIZE - bytes.len() {
+                return Err(size_error());
+            }
+            bytes.extend_from_slice(&chunk);
         }
         Ok(ArtworkData {
             content_type,
@@ -530,12 +544,7 @@ fn parse_emby_items(document: &Value, server_paths: &[PathBuf]) -> Vec<Discovere
 }
 
 fn path_is_within(path: &str, root: &str) -> bool {
-    let path = normalize_server_path(path).to_ascii_lowercase();
-    let root = normalize_server_path(root).to_ascii_lowercase();
-    path == root
-        || path
-            .strip_prefix(&root)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+    path_prefix_matches(&server_path_key(path), &server_path_key(root))
 }
 
 #[derive(Debug, Deserialize)]
@@ -668,12 +677,11 @@ fn deduplicate_libraries(rows: Vec<DiscoveredLibrary>) -> Vec<DiscoveredLibrary>
     let mut rows: Vec<_> = rows
         .into_iter()
         .filter(|row| {
-            let key = row.local_path.as_ref().map_or_else(
-                || row.server_path.clone(),
-                |path| path.to_string_lossy().into_owned(),
+            let key = row.local_path.as_deref().map_or_else(
+                || server_path_key(&row.server_path),
+                mkvo_application::path_key,
             );
-            let key = normalize_server_path(&key).to_ascii_lowercase();
-            seen.insert(key)
+            seen.insert(key.trim_end_matches('/').to_owned())
         })
         .collect();
     rows.sort_by(|left, right| {
@@ -687,44 +695,57 @@ fn deduplicate_libraries(rows: Vec<DiscoveredLibrary>) -> Vec<DiscoveredLibrary>
 
 pub fn map_server_path(server_path: &str, mappings: &[MediaServerPathMapping]) -> Option<PathBuf> {
     let normalized_path = normalize_server_path(server_path);
+    let key = server_path_key(server_path);
     let mapping = mappings
         .iter()
+        .filter(|mapping| !mapping.server_path_prefix.trim().is_empty())
         .filter_map(|mapping| {
-            let prefix = normalize_server_path(&mapping.server_path_prefix);
-            path_prefix_matches(&normalized_path, &prefix).then_some((mapping, prefix))
+            let prefix = server_path_key(&mapping.server_path_prefix);
+            path_prefix_matches(&key, &prefix).then_some((mapping, prefix.len()))
         })
-        .max_by_key(|(_, prefix)| prefix.len())?;
-    let suffix = normalized_path[mapping.1.len()..].trim_start_matches('/');
+        .max_by_key(|(_, prefix_len)| *prefix_len)?;
+    let suffix = normalized_path[mapping.1..].trim_start_matches('/');
     let mut local = mapping.0.local_path_prefix.clone();
     for component in suffix.split('/').filter(|component| !component.is_empty()) {
+        let mut components = Path::new(component).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return None;
+        }
         local.push(component);
     }
     Some(local)
 }
 
 fn normalize_server_path(path: &str) -> String {
-    let value = path.trim().replace('\\', "/");
-    value.trim_end_matches('/').to_owned()
+    let path = path.trim();
+    if windows_server_path(path) {
+        path.replace('\\', "/").trim_end_matches('/').to_owned()
+    } else {
+        path.trim_end_matches('/').to_owned()
+    }
+}
+
+fn windows_server_path(path: &str) -> bool {
+    path.as_bytes().get(1) == Some(&b':') || path.starts_with("//") || path.starts_with(r"\\")
+}
+
+fn server_path_key(path: &str) -> String {
+    let normalized = normalize_server_path(path);
+    if windows_server_path(&normalized) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
 }
 
 fn path_prefix_matches(path: &str, prefix: &str) -> bool {
-    let case_insensitive = path.as_bytes().get(1) == Some(&b':')
-        || prefix.as_bytes().get(1) == Some(&b':')
-        || path.starts_with("//")
-        || prefix.starts_with("//");
-    if case_insensitive {
-        let path = path.to_ascii_lowercase();
-        let prefix = prefix.to_ascii_lowercase();
-        path == prefix
-            || path
-                .strip_prefix(&prefix)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-    } else {
-        path == prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 pub fn local_path_is_available(path: Option<&Path>) -> bool {
@@ -827,7 +848,8 @@ mod tests {
         let rows = parse_emby_items(
             &json!({"Items":[
                 {"Id":"series-1","Name":"Example Show","Type":"Series","ProductionYear":2024,"Path":"/media/tv/Example Show","ImageTags":{"Primary":"tag"}},
-                {"Id":"movie-1","Name":"Outside","Type":"Movie","Path":"/media/movies/Outside.mkv"}
+                {"Id":"movie-1","Name":"Outside","Type":"Movie","Path":"/media/movies/Outside.mkv"},
+                {"Id":"series-2","Name":"Different library","Type":"Series","Path":"/media/TV/Different library"}
             ]}),
             &[PathBuf::from("/media/tv")],
         );

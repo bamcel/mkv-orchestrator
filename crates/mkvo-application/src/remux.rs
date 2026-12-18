@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use mkvo_domain::{
     ExternalSubtitle, IdempotencyKey, MediaFile, OperationKind, OperationPlan, PlanConflict,
     PlanConflictKind, PlanContext, RemuxMode, RemuxPlan, RemuxPlanItem, RemuxPlanPayload,
@@ -103,18 +103,15 @@ impl RemuxPlanner {
                 "remux preview requires at least one file".to_owned(),
             ));
         }
-        if request.expires_in_seconds == 0 {
-            return Err(ApplicationError::InvalidRequest(
-                "remux plan expiration must be positive".to_owned(),
-            ));
-        }
+        let now = Utc::now();
+        let expires_at = crate::plan_expiry(now, request.expires_in_seconds, "remux")?;
         let output_suffix = request.options.output_suffix.trim();
         if request.options.preserve_source
             && matches!(request.mode, RemuxMode::Remux | RemuxMode::MuxSubtitles)
             && (output_suffix.is_empty()
-                || !output_suffix
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')))
+                || !output_suffix.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+                }))
         {
             return Err(ApplicationError::InvalidRequest(
                 "remux output suffix must contain only letters, numbers, dots, dashes, or underscores"
@@ -137,9 +134,7 @@ impl RemuxPlanner {
                     .parent()
                     .unwrap_or_else(|| Path::new(""))
                     .to_owned(),
-                RemuxMode::Remux | RemuxMode::MuxSubtitles
-                    if request.options.preserve_source =>
-                {
+                RemuxMode::Remux | RemuxMode::MuxSubtitles if request.options.preserve_source => {
                     preserved_output_for(file, output_suffix)
                 }
                 RemuxMode::Remux | RemuxMode::MuxSubtitles => file.path.clone(),
@@ -237,6 +232,8 @@ impl RemuxPlanner {
             }
             if request.mode == RemuxMode::Remux
                 && selected_track_ids.len() == file.tracks.len()
+                && request.options.preserve_chapters
+                && request.options.preserve_attachments
             {
                 conflicts.push(PlanConflict::informational(
                     PlanConflictKind::NoChange,
@@ -311,29 +308,33 @@ impl RemuxPlanner {
             .items
             .iter()
             .flat_map(|item| {
-                std::iter::once(if same_path(&item.source, &item.final_output)
-                    || item.delete_source_after_success
-                {
-                    ResourceClaim::write(item.source.clone())
-                } else {
-                    ResourceClaim::read(item.source.clone())
-                })
-                    .chain(std::iter::once(ResourceClaim::write(
-                        item.temporary_output.clone(),
-                    )))
-                    .chain(std::iter::once(ResourceClaim::write(
-                        item.final_output.clone(),
-                    )))
-                    .chain(
-                        item.external_subtitles
-                            .iter()
-                            .map(|subtitle| ResourceClaim::read(subtitle.path.clone())),
-                    )
-                    .chain(
-                        item.extract_tracks
-                            .iter()
-                            .map(|track| ResourceClaim::write(track.output.clone())),
-                    )
+                std::iter::once(
+                    if same_path(&item.source, &item.final_output)
+                        || item.delete_source_after_success
+                    {
+                        ResourceClaim::write(item.source.clone())
+                    } else {
+                        ResourceClaim::read(item.source.clone())
+                    },
+                )
+                .chain(std::iter::once(ResourceClaim::write(
+                    item.temporary_output.clone(),
+                )))
+                .chain(std::iter::once(ResourceClaim::write(
+                    item.final_output.clone(),
+                )))
+                .chain(item.external_subtitles.iter().map(|subtitle| {
+                    if item.delete_external_subtitles_after_success {
+                        ResourceClaim::write(subtitle.path.clone())
+                    } else {
+                        ResourceClaim::read(subtitle.path.clone())
+                    }
+                }))
+                .chain(
+                    item.extract_tracks
+                        .iter()
+                        .map(|track| ResourceClaim::write(track.output.clone())),
+                )
             })
             .collect();
         let context = PlanContext {
@@ -353,15 +354,13 @@ impl RemuxPlanner {
             RemuxMode::MuxSubtitles => OperationKind::MuxSubtitles,
             RemuxMode::ExtractSubtitles => OperationKind::ExtractSubtitles,
         };
-        let now = Utc::now();
-        let ttl = i64::try_from(request.expires_in_seconds).unwrap_or(i64::MAX);
         OperationPlan::new(
             kind,
             &request,
             payload,
             context,
             now,
-            now + Duration::seconds(ttl),
+            expires_at,
             request.idempotency_key.clone(),
         )
         .map_err(|error| ApplicationError::Internal(error.to_string()))
@@ -414,29 +413,34 @@ fn preserved_output_for(file: &MediaFile, suffix: &str) -> PathBuf {
 }
 
 fn mark_duplicate_outputs(items: &mut [RemuxPlanItem]) {
-    let mut outputs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut outputs = BTreeMap::<String, (PathBuf, Vec<usize>)>::new();
     for (index, item) in items.iter().enumerate() {
-        if item.mode != RemuxMode::ExtractSubtitles
-            && !same_path(&item.source, &item.final_output)
+        if item.mode != RemuxMode::ExtractSubtitles && !same_path(&item.source, &item.final_output)
         {
             outputs
                 .entry(path_key(&item.final_output))
-                .or_default()
+                .or_insert_with(|| (item.final_output.clone(), Vec::new()))
+                .1
                 .push(index);
         }
         for extraction in &item.extract_tracks {
             outputs
                 .entry(path_key(&extraction.output))
-                .or_default()
+                .or_insert_with(|| (extraction.output.clone(), Vec::new()))
+                .1
                 .push(index);
         }
     }
-    for indices in outputs.values().filter(|indices| indices.len() > 1) {
-        for &index in indices {
+    for (output, mut indices) in outputs
+        .into_values()
+        .filter(|(_, indices)| indices.len() > 1)
+    {
+        indices.dedup();
+        for index in indices {
             items[index].conflicts.push(PlanConflict::blocking(
                 PlanConflictKind::DuplicateTarget,
                 "Multiple actions write the same output",
-                Some(items[index].final_output.clone()),
+                Some(output.clone()),
             ));
         }
     }
@@ -510,24 +514,51 @@ mod tests {
     fn batch_extraction_checks_subtitle_files_instead_of_shared_parent_directory() {
         for duplicate in [false, true] {
             let files = vec![media("show/Episode 01.mkv"), media("show/Episode 02.mkv")];
-            let extractions = files.iter().enumerate().map(|(index, file)| {
-                (file.path.clone(), vec![TrackExtraction {
-                    track_id: 2,
-                    kind: TrackKind::Subtitle,
-                    output: PathBuf::from(format!("show/Episode {}.eng.2.srt", if duplicate { 0 } else { index })),
-                }])
-            }).collect();
-            let plan = RemuxPlanner.build_plan(RemuxPlanRequest {
-                mode: RemuxMode::ExtractSubtitles, files, extractions,
-                source_access: BTreeMap::new(), options: RemuxOptions::default(),
-                external_subtitles: BTreeMap::new(), existing_paths: BTreeSet::new(),
-                authorized_roots: Vec::new(), settings_fingerprint: "settings".to_owned(),
-                tool_fingerprints: BTreeMap::new(), expires_in_seconds: 60,
-                idempotency_key: IdempotencyKey::generate(),
-            }).unwrap();
-            assert!(plan.payload.items.iter().all(|item| item.can_apply() == !duplicate));
-            assert!(plan.payload.items.iter().all(|item| item.conflicts.iter()
-                .any(|conflict| conflict.kind == PlanConflictKind::DuplicateTarget) == duplicate));
+            let extractions = files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    (
+                        file.path.clone(),
+                        vec![TrackExtraction {
+                            track_id: 2,
+                            kind: TrackKind::Subtitle,
+                            output: PathBuf::from(format!(
+                                "show/Episode {}.eng.2.srt",
+                                if duplicate { 0 } else { index }
+                            )),
+                        }],
+                    )
+                })
+                .collect();
+            let plan = RemuxPlanner
+                .build_plan(RemuxPlanRequest {
+                    mode: RemuxMode::ExtractSubtitles,
+                    files,
+                    extractions,
+                    source_access: BTreeMap::new(),
+                    options: RemuxOptions::default(),
+                    external_subtitles: BTreeMap::new(),
+                    existing_paths: BTreeSet::new(),
+                    authorized_roots: Vec::new(),
+                    settings_fingerprint: "settings".to_owned(),
+                    tool_fingerprints: BTreeMap::new(),
+                    expires_in_seconds: 60,
+                    idempotency_key: IdempotencyKey::generate(),
+                })
+                .unwrap();
+            assert!(
+                plan.payload
+                    .items
+                    .iter()
+                    .all(|item| item.can_apply() != duplicate)
+            );
+            assert!(plan.payload.items.iter().all(|item| {
+                item.conflicts
+                    .iter()
+                    .any(|conflict| conflict.kind == PlanConflictKind::DuplicateTarget)
+                    == duplicate
+            }));
         }
     }
 
@@ -555,10 +586,21 @@ mod tests {
 
         let plan = RemuxPlanner.build_plan(request).unwrap();
         let item = &plan.payload.items[0];
-        assert_eq!(item.final_output, PathBuf::from("show/Episode 01.filtered.mkv"));
+        assert_eq!(
+            item.final_output,
+            PathBuf::from("show/Episode 01.filtered.mkv")
+        );
         assert!(item.can_apply());
-        assert!(plan.context.resources.contains(&ResourceClaim::read("show/Episode 01.mkv")));
-        assert!(plan.context.resources.contains(&ResourceClaim::write("show/Episode 01.filtered.mkv")));
+        assert!(
+            plan.context
+                .resources
+                .contains(&ResourceClaim::read("show/Episode 01.mkv"))
+        );
+        assert!(
+            plan.context
+                .resources
+                .contains(&ResourceClaim::write("show/Episode 01.filtered.mkv"))
+        );
     }
 
     #[test]
@@ -585,10 +627,12 @@ mod tests {
 
         let plan = RemuxPlanner.build_plan(request).unwrap();
         assert!(!plan.payload.items[0].can_apply());
-        assert!(plan.payload.items[0]
-            .conflicts
-            .iter()
-            .any(|conflict| conflict.kind == PlanConflictKind::ExistingTarget));
+        assert!(
+            plan.payload.items[0]
+                .conflicts
+                .iter()
+                .any(|conflict| conflict.kind == PlanConflictKind::ExistingTarget)
+        );
     }
 
     #[test]
@@ -635,13 +679,20 @@ mod tests {
             expires_in_seconds: 60,
             idempotency_key: IdempotencyKey::generate(),
         };
-        let plan = RemuxPlanner.build_plan(request).unwrap();
+        let plan = RemuxPlanner.build_plan(request.clone()).unwrap();
         assert!(
             plan.payload.items[0]
                 .conflicts
                 .iter()
                 .any(|conflict| conflict.kind == PlanConflictKind::NoChange)
         );
+        for (preserve_chapters, preserve_attachments) in [(false, true), (true, false)] {
+            let mut request = request.clone();
+            request.options.preserve_chapters = preserve_chapters;
+            request.options.preserve_attachments = preserve_attachments;
+            let plan = RemuxPlanner.build_plan(request).unwrap();
+            assert!(plan.payload.items[0].can_apply());
+        }
     }
 
     #[test]

@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { StrictMode, type ReactNode } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 import { MediaLibraryProvider, useMediaLibrary } from "./MediaLibraryContext";
 import { createMockBackendClient } from "../backend/mockClient";
 import { setBackendClient } from "../backend/runtime";
-import type { MediaFileRow } from "../api";
+import type { CurrentScanResponse, MediaFileRow } from "../api";
 
 function file(path: string, extension = ".mkv"): MediaFileRow {
   return {
@@ -44,6 +45,20 @@ describe("working set persistence", () => {
         setFileSelection: () => new Promise(() => undefined)
       })
     );
+  });
+
+  it("selects POSIX files whose names differ only in case independently", () => {
+    const view = library();
+    const paths = ["/media/Show.mkv", "/media/show.mkv"];
+    act(() => {
+      view.result.current.setFiles(paths.map((path) => file(path)));
+      view.result.current.hydrateSelection([paths[0]]);
+      view.result.current.toggleSelectedPath(paths[1]);
+    });
+    expect(view.result.current.selectedPaths).toEqual(paths);
+
+    act(() => view.result.current.toggleSelectedPath(paths[0]));
+    expect(view.result.current.selectedPaths).toEqual([paths[1]]);
   });
 
   /// Re-picking files across a large library after every reload is the whole
@@ -128,7 +143,7 @@ describe("working set persistence", () => {
 
   /// Rust owns the working set, so a selection made in the UI has to reach it —
   /// otherwise an operation could run against a set the backend disagrees with.
-  it("pushes every selection change to the backend", async () => {
+  it("saves a toggled selection to the backend", async () => {
     const setFileSelection = vi.fn().mockResolvedValue({
       updatedUtc: null,
       files: [],
@@ -142,6 +157,31 @@ describe("working set persistence", () => {
     act(() => result.current.toggleSelectedPath("/media/a.mkv"));
 
     await waitFor(() => expect(setFileSelection).toHaveBeenCalledWith(["/media/a.mkv"]));
+  });
+
+  it("keeps newer selections visible while an older save completes in Strict Mode", async () => {
+    const files = [file("/media/a.mkv"), file("/media/b.mkv")];
+    const response = (selectedPaths: string[]): CurrentScanResponse => ({ updatedUtc: null, files, summary: emptySummary, selectedPaths });
+    let resolveFirst!: (value: CurrentScanResponse) => void;
+    let resolveSecond!: (value: CurrentScanResponse) => void;
+    const setFileSelection = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    setBackendClient(createMockBackendClient({ setFileSelection }));
+    const { result } = renderHook(() => useMediaLibrary(), {
+      wrapper: ({ children }: { children: ReactNode }) => <StrictMode><MediaLibraryProvider>{children}</MediaLibraryProvider></StrictMode>
+    });
+
+    act(() => result.current.setFiles(files));
+    act(() => result.current.toggleSelectedPath(files[0].path));
+    await waitFor(() => expect(setFileSelection).toHaveBeenCalledTimes(1));
+    act(() => result.current.toggleSelectedPath(files[1].path));
+    await act(async () => resolveFirst(response([files[0].path])));
+
+    expect(setFileSelection).toHaveBeenCalledTimes(2);
+    expect(setFileSelection).toHaveBeenLastCalledWith(files.map((item) => item.path));
+    expect(result.current.selectedPaths).toEqual(files.map((item) => item.path));
+    await act(async () => resolveSecond(response(files.map((item) => item.path))));
   });
 
   /// The backend is authoritative, so what it reports wins over whatever this

@@ -31,8 +31,60 @@ beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
 });
-
 describe("MKV Operations file selection", () => {
+  it("keeps hidden track removal and subtitle actions out of the current workflow", async () => {
+    const user = userEvent.setup();
+    const file = mediaFile("Episode 01.mkv");
+    const scan = { files: [file], selectedPaths: [file.path], summary: { total: 1, mkv: 1, mp4: 0, failed: 0, cached: 0 } };
+    const buildMuxPreview = vi.fn((_request: MuxPreviewRequest) => Promise.resolve({
+      actions: [], noChangeFiles: [], summary: "ready", status: "ready", planId: null, planFingerprint: null, idempotencyKey: null
+    }));
+    const view = renderWithBackend(<MediaLibraryProvider><MuxRemuxPage workflow="remove" /></MediaLibraryProvider>, {
+      getCurrentScanFiles: async () => scan,
+      getWebSettings: async () => ({} as WebSettings),
+      setFileSelection: async (selectedPaths) => ({ ...scan, selectedPaths }),
+      buildMuxPreview
+    });
+    await screen.findByText(file.fileName);
+    await user.click(screen.getByRole("checkbox", { name: "Remove unwanted track IDs" }));
+    view.rerender(<MediaLibraryProvider><MuxRemuxPage workflow="subtitles" /></MediaLibraryProvider>);
+    await user.click(screen.getByRole("checkbox", { name: "Mux matching external subtitles" }));
+    await user.click(screen.getByRole("tab", { name: "Subtitle Extract" }));
+    await user.click(screen.getByRole("checkbox", { name: /^Extract subtitles$/ }));
+    await user.click(screen.getByRole("button", { name: "Preview Summary" }));
+    await waitFor(() => expect(buildMuxPreview).toHaveBeenCalledTimes(1));
+    expect(buildMuxPreview.mock.calls[0][0]).toMatchObject({
+      removeUnwantedTrackIds: false,
+      muxMatchingExternalSubtitles: false,
+      extractSubtitles: true
+    });
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("tab", { name: "Subtitle Mux" }));
+    await user.click(screen.getByRole("button", { name: "Preview Summary" }));
+    await waitFor(() => expect(buildMuxPreview).toHaveBeenCalledTimes(2));
+    expect(buildMuxPreview.mock.calls[1][0]).toMatchObject({
+      removeUnwantedTrackIds: false,
+      muxMatchingExternalSubtitles: true,
+      extractSubtitles: false
+    });
+  });
+
+  it("shows subtitle font references alongside the original attachment description", async () => {
+    const file = mediaFile("Episode 01.mkv");
+    file.attachments = [{ id: 1, fileName: "Arial_1.ttf", contentType: "font/ttf", sizeBytes: 1234, description: "Embedded font" }];
+    const getAttachmentFontUsage = vi.fn().mockResolvedValue({ "1": "Font family referenced by subtitles: #3 eng — Dialogue; #5 eng — Signs & Songs" });
+    renderWithBackend(<MediaLibraryProvider><MuxRemuxPage workflow="subtitles" /></MediaLibraryProvider>, {
+      getCurrentScanFiles: async () => ({ files: [file], selectedPaths: [file.path], summary: { total: 1, mkv: 1, mp4: 0, failed: 0, cached: 0 } }),
+      getWebSettings: async () => ({} as WebSettings),
+      getAttachmentFontUsage
+    });
+    await screen.findByText("Episode 01.mkv");
+    expect(getAttachmentFontUsage).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "File Details: Attachments" }));
+    expect(await screen.findByText(/Embedded font · Font family referenced by subtitles: #3 eng/)).toBeInTheDocument();
+    expect(getAttachmentFontUsage).toHaveBeenCalledWith(file.path);
+  });
+
   it("replaces originals by default and allows preserving them", async () => {
     const user = userEvent.setup();
     const file = mediaFile("Episode 01.mkv");
@@ -289,7 +341,7 @@ describe("MKV Operations removed-track preview", () => {
       keepSubtitleLanguages: "eng",
       removeUnwantedTrackIds: true,
       removeTrackIdsText: "3"
-    })[file.path.toLowerCase()];
+    })[file.path];
 
     expect(details).toEqual([
       "Removed tracks (2):",

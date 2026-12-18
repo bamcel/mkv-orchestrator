@@ -237,23 +237,7 @@ impl MkvoRuntime {
                     {
                         continue;
                     }
-                    let (disposition, reason) = if journal.step == 0
-                        && journal
-                            .items
-                            .iter()
-                            .all(|item| item.status == mkvo_application::JournalItemStatus::Pending)
-                    {
-                        (
-                            RecoveryDisposition::CleanRetry,
-                            "orphan journal has no completed item mutations".to_owned(),
-                        )
-                    } else {
-                        (
-                            RecoveryDisposition::ManualReview,
-                            "orphan journal records completed or uncertain item mutations"
-                                .to_owned(),
-                        )
-                    };
+                    let (disposition, reason) = super::recovery::classify_journal(&journal);
                     match disposition {
                         RecoveryDisposition::CleanRetry => report.clean_retry += 1,
                         RecoveryDisposition::ManualReview => report.manual_review += 1,

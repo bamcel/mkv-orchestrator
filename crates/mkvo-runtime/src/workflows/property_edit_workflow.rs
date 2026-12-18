@@ -1,4 +1,5 @@
 use super::*;
+use mkvo_application::AllTrackEditIntent;
 
 impl MkvoRuntime {
     pub(super) async fn load_propedit_template_impl(
@@ -46,18 +47,20 @@ impl MkvoRuntime {
         })
     }
 
-    pub(super) async fn build_propedit_preview_impl(
+    pub async fn build_propedit_preview_with_all_track_edits(
         &self,
         request: PropEditPreviewRequest,
+        all_track_edits: Vec<AllTrackEditIntent>,
     ) -> RuntimeResult<PropEditPreviewResponse> {
-        let plan = self.plan_propedit(&request).await?;
+        let plan = self.plan_propedit(&request, all_track_edits).await?;
         self.persist_plan(&plan).await?;
         Ok(propedit_preview_response(&plan))
     }
 
-    pub(super) async fn plan_propedit(
+    async fn plan_propedit(
         &self,
         request: &PropEditPreviewRequest,
+        all_track_edits: Vec<AllTrackEditIntent>,
     ) -> RuntimeResult<PropertyEditPlan> {
         let files = self
             .resolve_rows(&request.files, &request.selected_paths)
@@ -83,6 +86,7 @@ impl MkvoRuntime {
                 ),
                 video_track_name: title_edit(request.video_title_mode, &request.custom_video_title),
                 track_edits: build_track_edits(request),
+                all_track_edits,
                 authorized_roots: self.authorized_root_paths(),
                 settings_fingerprint,
                 tool_fingerprints: self.tool_fingerprints().await?,
@@ -176,13 +180,19 @@ impl MkvoRuntime {
             )
             .await?;
         let total = u64::try_from(runnable.len()).unwrap_or(u64::MAX);
-        let workers = self
-            .settings_service()
-            .load()
-            .await?
-            .settings
-            .workers
-            .max_edit_workers;
+        let workers = match self.config().edit_worker_override {
+            Some(workers) => workers,
+            None => {
+                self.dependencies()
+                    .settings
+                    .load()
+                    .await?
+                    .0
+                    .workers
+                    .max_edit_workers
+            }
+        }
+        .clamp(1, 6);
         let mut executions = stream::iter(runnable.into_iter().enumerate())
             .map(|(index, item)| async move {
                 let key = item.path.to_string_lossy().into_owned();
@@ -229,8 +239,7 @@ impl MkvoRuntime {
             "Property-edit plan completed",
             &plan.metadata.id.to_string(),
         )
-        .await
-        .map_err(runtime_application_error)?;
+        .await;
         Ok(JobCompletion {
             result: Some(serde_json::to_value(response).map_err(|error| {
                 ApplicationError::Internal(format!("propedit result serialization failed: {error}"))
@@ -273,7 +282,7 @@ impl MkvoRuntime {
         }
         // Refresh each successful file immediately. If a later file in the
         // batch fails, every tab still sees the edits that already landed.
-        self.refresh_working_set(std::slice::from_ref(&item.path))
+        self.refresh_working_set(std::slice::from_ref(&item.path), None)
             .await;
         Ok(())
     }

@@ -60,7 +60,7 @@ fn status(auth: &AuthState, peer: Option<SocketAddr>, authenticated: bool) -> Au
     let password_required = auth.password_required(peer);
     AuthStatus {
         username: auth.username().to_owned(),
-        authenticated,
+        authenticated: !password_required || authenticated,
         password_required,
         idle_timeout_minutes: if password_required {
             auth.security_settings().idle_timeout_minutes
@@ -81,7 +81,7 @@ async fn auth_status(State(auth): State<AuthState>, request: Request) -> Json<Au
     Json(status(
         &auth,
         peer(&request),
-        !auth.password_required(peer(&request)) || auth.authenticated(request.headers()),
+        auth.authenticated(request.headers()),
     ))
 }
 
@@ -404,7 +404,13 @@ impl AuthState {
         {
             sessions.remove(token);
         }
-        HeaderValue::from_static("mkvo_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        if self.secure_cookie {
+            HeaderValue::from_static(
+                "mkvo_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure",
+            )
+        } else {
+            HeaderValue::from_static("mkvo_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        }
     }
 }
 
@@ -467,6 +473,15 @@ mod tests {
         assert!(enabled.login("admin", "password").is_some());
         let restarted = AuthState::load(directory.path(), Some("password"), "admin", true).unwrap();
         assert!(!restarted.authenticated(&headers));
+        let expired_cookie = auth.logout(&headers);
+        assert!(
+            expired_cookie
+                .to_str()
+                .unwrap()
+                .ends_with("Max-Age=0; Secure")
+        );
+        assert!(!auth.authenticated(&headers));
+        assert!(status(&auth.with_authentication(false), None, false).authenticated);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use mkvo_runtime::compat::AttachmentFontUsageRequest;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::broadcast::error::RecvError;
@@ -289,6 +290,27 @@ pub async fn clear_rename_batches(runtime: State<'_, RuntimeState>) -> CommandRe
 #[tauri::command]
 pub async fn build_mux_preview(runtime: State<'_, RuntimeState>, request: Value) -> CommandResult {
     encode_response(runtime.build_mux_preview(decode_request(request)?).await)
+}
+
+#[tauri::command]
+pub async fn discover_subtitle_fonts(
+    runtime: State<'_, RuntimeState>,
+    request: Value,
+) -> CommandResult {
+    encode_response(
+        runtime
+            .discover_subtitle_fonts(decode_request(request)?)
+            .await,
+    )
+}
+
+#[tauri::command]
+pub async fn attachment_font_usage(
+    runtime: State<'_, RuntimeState>,
+    request: Value,
+) -> CommandResult {
+    let request: AttachmentFontUsageRequest = decode_request(request)?;
+    encode_response(runtime.attachment_font_usage(&request.file_path).await)
 }
 
 #[tauri::command]

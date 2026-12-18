@@ -1,5 +1,28 @@
 use super::*;
 
+const SUBTREE_FILTER: &str = "file_path = ?1 OR instr(file_path, ?2) = 1
+     OR file_path LIKE ?3 ESCAPE '^' OR file_path LIKE ?4 ESCAPE '^'";
+
+fn subtree_parameters(root: &Path) -> (String, Option<String>, Option<String>, Option<String>) {
+    let root = path_text(root);
+    if mkvo_domain::is_windows_path(&root) {
+        let root = root.trim_end_matches(['/', '\\']).to_owned();
+        let pattern = escape_like(&root);
+        (
+            root,
+            None,
+            Some(format!("{pattern}/%")),
+            Some(format!("{pattern}\\%")),
+        )
+    } else {
+        // SQLite LIKE ignores ASCII case. A literal POSIX prefix keeps both
+        // case and backslash-bearing filenames distinct.
+        let directory = root.trim_end_matches('/');
+        let prefix = format!("{directory}/");
+        (root, Some(prefix), None, None)
+    }
+}
+
 impl SqliteStore {
     pub fn cache_count(&self) -> StoreResult<u64> {
         let connection = self.connection()?;
@@ -9,19 +32,19 @@ impl SqliteStore {
     }
 
     pub fn list_media_under(&self, root: &Path) -> StoreResult<Vec<CachedMedia>> {
-        let root = path_text(root).trim_end_matches(['/', '\\']).to_owned();
-        let escaped_root = escape_like(&root);
-        let slash = format!("{escaped_root}/%");
-        let backslash = format!("{escaped_root}\\%");
+        if root.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (root, exact, slash, backslash) = subtree_parameters(root);
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT file_path, file_size, modified_at_ns, quick_hash, tool_fingerprint,
                     scanned_at_ms, payload_json
              FROM media_cache
-             WHERE file_path = ?1 OR file_path LIKE ?2 ESCAPE '^' OR file_path LIKE ?3 ESCAPE '^'
+             WHERE {SUBTREE_FILTER}
              ORDER BY file_path",
-        )?;
-        let rows = statement.query_map(params![root, slash, backslash], |row| {
+        ))?;
+        let rows = statement.query_map(params![root, exact, slash, backslash], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -135,14 +158,14 @@ impl SqliteStore {
     }
 
     pub fn remove_media_under(&self, root: &Path) -> StoreResult<u64> {
-        let root = path_text(root).trim_end_matches(['/', '\\']).to_owned();
-        let escaped_root = escape_like(&root);
-        let slash = format!("{escaped_root}/%");
-        let backslash = format!("{escaped_root}\\%");
+        if root.as_os_str().is_empty() {
+            return Ok(0);
+        }
+        let (root, exact, slash, backslash) = subtree_parameters(root);
         let connection = self.connection()?;
         let removed = connection.execute(
-            "DELETE FROM media_cache WHERE file_path = ?1 OR file_path LIKE ?2 ESCAPE '^' OR file_path LIKE ?3 ESCAPE '^'",
-            params![root, slash, backslash],
+            &format!("DELETE FROM media_cache WHERE {SUBTREE_FILTER}"),
+            params![root, exact, slash, backslash],
         )?;
         u64::try_from(removed).map_err(|_| StoreError::NumericOverflow)
     }

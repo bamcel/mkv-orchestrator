@@ -8,9 +8,13 @@ impl MkvoRuntime {
         let files = if request.paths.is_empty() {
             self.resolve_rows(&request.files, &[]).await?
         } else {
-            let requested: BTreeSet<_> = request.paths.iter().map(|path| path_key(path)).collect();
+            let requested: BTreeSet<_> = request
+                .paths
+                .iter()
+                .map(|path| path_key(Path::new(path)))
+                .collect();
             let mut files = self.current_domain_files().await;
-            files.retain(|file| requested.contains(&path_key(&display_path(&file.path))));
+            files.retain(|file| requested.contains(&path_key(&file.path)));
             files
         };
         let audit = LibraryAuditService.build(&self.config().media_root, &files, &[]);
@@ -78,34 +82,48 @@ impl MkvoRuntime {
         rows: &[mkvo_contracts::MediaFileRow],
         selected_paths: &[String],
     ) -> RuntimeResult<Vec<MediaFile>> {
-        let current = self.current_domain_files().await;
-        let selected: BTreeSet<_> = selected_paths.iter().map(|path| path_key(path)).collect();
-        let source_rows: Vec<_> = rows
-            .iter()
-            .filter(|row| selected.is_empty() || selected.contains(&path_key(&row.path)))
+        let mut current: BTreeMap<_, _> = self
+            .current_domain_files()
+            .await
+            .into_iter()
+            .map(|file| (path_key(&file.path), file))
             .collect();
-        let mut files = Vec::with_capacity(source_rows.len());
-        for row in source_rows {
-            if let Some(file) = current
-                .iter()
-                .find(|file| same_path(&file.path, Path::new(&row.path)))
-            {
+        let selected: BTreeSet<_> = selected_paths
+            .iter()
+            .map(|path| path_key(Path::new(path)))
+            .collect();
+        let mut files = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let path = Path::new(&row.path);
+            let key = path_key(path);
+            if (!selected.is_empty() && !selected.contains(&key)) || !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(mut file) = current.remove(&key) {
                 // The row is the track layout the user is looking at. Keep
                 // the runtime's fingerprint and rich file metadata, but plan
                 // track operations against the exact IDs displayed in the UI
                 // so a stale cached domain projection cannot target a
                 // different track or incorrectly report no change.
-                let mut resolved = file.clone();
-                resolved.tracks = tracks_from_row(row);
-                files.push(resolved);
+                if mkvo_contracts::MediaFileRow::from(&file).tracks != row.tracks {
+                    file.tracks = tracks_from_row(row);
+                }
+                files.push(file);
                 continue;
             }
-            let path = PathBuf::from(&row.path);
-            let fingerprint = self.dependencies().file_system.fingerprint(&path).await?;
-            files.push(media_from_row(row, fingerprint));
+            let fingerprint = self.dependencies().file_system.fingerprint(path).await?;
+            let file = match self.dependencies().cache.get_valid(&fingerprint).await {
+                Ok(Some(cached))
+                    if mkvo_contracts::MediaFileRow::from(&cached).tracks == row.tracks =>
+                {
+                    cached
+                }
+                _ => media_from_row(row, fingerprint),
+            };
+            files.push(file);
         }
         files.sort_by(|left, right| left.path.cmp(&right.path));
-        files.dedup_by(|left, right| same_path(&left.path, &right.path));
         Ok(files)
     }
 
@@ -125,16 +143,27 @@ impl MkvoRuntime {
         key: &IdempotencyKey,
     ) -> RuntimeResult<OperationPlan<T>> {
         let plan = self.load_referenced_plan(id, fingerprint, key).await?;
+        self.validate_plan_environment(&plan.context).await?;
+        for expected in &plan.context.input_fingerprints {
+            self.revalidate_fingerprint(expected).await?;
+        }
+        Ok(plan)
+    }
+
+    pub(super) async fn validate_plan_environment(
+        &self,
+        context: &mkvo_domain::PlanContext,
+    ) -> RuntimeResult<()> {
         let settings = self.dependencies().settings.load().await?.0;
         let actual_settings = stable_fingerprint(&settings)
             .map_err(|error| RuntimeError::internal(error.to_string()))?;
-        if plan.context.settings_fingerprint != actual_settings {
+        if context.settings_fingerprint != actual_settings {
             return Err(RuntimeError::new(
                 mkvo_contracts::ApiErrorCode::PlanStale,
                 "settings changed after the preview was created",
             ));
         }
-        for (name, expected) in &plan.context.tool_fingerprints {
+        for (name, expected) in &context.tool_fingerprints {
             let actual = self.dependencies().tools.status(name).await?;
             if !actual.available
                 || !same_path(&expected.executable, Path::new(&actual.resolved_path))
@@ -146,10 +175,7 @@ impl MkvoRuntime {
                 ));
             }
         }
-        for expected in &plan.context.input_fingerprints {
-            self.revalidate_fingerprint(expected).await?;
-        }
-        Ok(plan)
+        Ok(())
     }
 
     pub(super) async fn load_referenced_plan<T: DeserializeOwned + Serialize>(
@@ -244,13 +270,9 @@ impl MkvoRuntime {
             .collect())
     }
 
-    pub(super) async fn append_log(
-        &self,
-        area: &str,
-        message: &str,
-        detail: &str,
-    ) -> RuntimeResult<()> {
-        self.dependencies()
+    pub(super) async fn append_log(&self, area: &str, message: &str, detail: &str) {
+        if let Err(error) = self
+            .dependencies()
             .logs
             .append(&OperationLogEntry {
                 timestamp_utc: Utc::now(),
@@ -260,8 +282,10 @@ impl MkvoRuntime {
                 message: message.to_owned(),
                 detail: detail.to_owned(),
             })
-            .await?;
-        Ok(())
+            .await
+        {
+            tracing::warn!(%error, area, "operation completion could not be logged");
+        }
     }
 
     pub(super) async fn validate_plan_reference(

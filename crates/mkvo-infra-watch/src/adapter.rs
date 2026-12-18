@@ -73,10 +73,7 @@ fn enumerate_files(
     quick_hash: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<FileFingerprint>, PortError> {
-    let ignored: BTreeSet<_> = ignored
-        .iter()
-        .map(|value| value.to_ascii_lowercase())
-        .collect();
+    let ignored: BTreeSet<_> = ignored.iter().map(|value| value.to_lowercase()).collect();
     let extensions: BTreeSet<_> = extensions
         .iter()
         .map(|value| value.trim_start_matches('.').to_ascii_lowercase())
@@ -120,7 +117,7 @@ fn enumerate_files(
 fn is_ignored_directory(entry: &DirEntry, ignored: &BTreeSet<String>) -> bool {
     entry.depth() > 0
         && entry.file_type().is_dir()
-        && ignored.contains(&entry.file_name().to_string_lossy().to_ascii_lowercase())
+        && ignored.contains(&entry.file_name().to_string_lossy().to_lowercase())
 }
 
 #[derive(Debug, Clone)]
@@ -272,12 +269,13 @@ fn quick_hash_file(path: &Path, length: u64) -> Result<String, std::io::Error> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&length.to_le_bytes());
     let mut buffer = vec![0; CHUNK];
-    let first = file.read(&mut buffer)?;
+    let first = length.min(CHUNK as u64) as usize;
+    file.read_exact(&mut buffer[..first])?;
     hasher.update(&buffer[..first]);
     if length > CHUNK as u64 {
-        file.seek(SeekFrom::End(-(CHUNK as i64)))?;
-        let last = file.read(&mut buffer)?;
-        hasher.update(&buffer[..last]);
+        file.seek(SeekFrom::Start(length - CHUNK as u64))?;
+        file.read_exact(&mut buffer)?;
+        hasher.update(&buffer);
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -322,6 +320,7 @@ impl Default for WatchState {
 #[derive(Debug, Clone)]
 pub struct WatchService {
     state: Arc<Mutex<WatchState>>,
+    lifecycle: Arc<Mutex<()>>,
     events: broadcast::Sender<WatchChange>,
     options: WatchOptions,
 }
@@ -331,6 +330,7 @@ impl WatchService {
         let (events, _) = broadcast::channel(options.channel_capacity.max(16));
         Self {
             state: Arc::new(Mutex::new(WatchState::default())),
+            lifecycle: Arc::new(Mutex::new(())),
             events,
             options,
         }
@@ -360,6 +360,7 @@ impl WatchBackend for WatchService {
     }
 
     async fn start(&self, settings: &WatchSettings) -> Result<(), PortError> {
+        let _lifecycle = self.lifecycle.lock().await;
         self.stop_inner().await;
         let mut options = self.options.clone();
         options.roots = settings.roots.clone();
@@ -374,9 +375,18 @@ impl WatchBackend for WatchService {
         } else {
             WatchMode::Auto
         };
-        let mut handle = WatchHandle::start(options).map_err(|error| {
-            PortError::unavailable(format!("watcher could not start: {error}"), true)
-        })?;
+        let start = tokio::task::spawn_blocking(move || WatchHandle::start(options))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        let mut handle = match start {
+            Ok(handle) => handle,
+            Err(error) => {
+                let message = format!("watcher could not start: {error}");
+                self.state.lock().await.error = Some(message.clone());
+                return Err(PortError::unavailable(message, true));
+            }
+        };
         let backend = if handle.active_mode() == WatchMode::Polling {
             WatchBackendKind::Polling
         } else {
@@ -386,6 +396,7 @@ impl WatchBackend for WatchService {
         let task_cancel = cancellation.clone();
         let state = Arc::clone(&self.state);
         let events = self.events.clone();
+        let mut current = self.state.lock().await;
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -409,19 +420,21 @@ impl WatchBackend for WatchService {
                     }
                 }
             }
-            state.lock().await.running = false;
+            let mut state = state.lock().await;
+            state.running = false;
+            state.watched_roots = 0;
         });
-        let mut state = self.state.lock().await;
-        state.task = Some(task);
-        state.cancellation = Some(cancellation);
-        state.running = true;
-        state.backend = backend;
-        state.watched_roots = settings.roots.len();
-        state.error = None;
+        current.task = Some(task);
+        current.cancellation = Some(cancellation);
+        current.running = true;
+        current.backend = backend;
+        current.watched_roots = settings.roots.len();
+        current.error = None;
         Ok(())
     }
 
     async fn stop(&self) -> Result<(), PortError> {
+        let _lifecycle = self.lifecycle.lock().await;
         self.stop_inner().await;
         Ok(())
     }
@@ -458,6 +471,15 @@ mod tests {
         let second = quick_hash_file(&path, 128 * 1024).expect("hash");
         let _ = std::fs::remove_file(path);
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn watcher_health_reports_a_start_failure() {
+        let service = WatchService::new(WatchOptions::default());
+        assert!(service.start(&WatchSettings::default()).await.is_err());
+        let health = service.health().await.unwrap();
+        assert!(!health.running);
+        assert!(health.error.unwrap().contains("watcher could not start"));
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-use mkvo_contracts::{JobEventEnvelope, JobKind, LogQuery};
+use mkvo_contracts::{JobEventEnvelope, JobKind, JobSnapshot, LogQuery};
 use tokio::sync::broadcast;
 
 use super::{LogExport, MkvoRuntime, RecentJobsResponse, parse_job_id};
@@ -7,26 +7,31 @@ use crate::{RuntimeError, RuntimeResult};
 
 impl MkvoRuntime {
     pub async fn get_operation_job(&self, id: &str) -> RuntimeResult<OperationJobResponse> {
-        let id = parse_job_id(id)?;
-        let snapshot = self
-            .inner
-            .jobs
-            .get(id)
-            .await?
-            .ok_or_else(|| RuntimeError::not_found(format!("operation job {id}")))?;
-        if snapshot.kind == JobKind::Scan {
-            return Err(RuntimeError::not_found(format!("operation job {id}")));
-        }
+        let snapshot = self.job_snapshot(id, false).await?;
         Ok(OperationJobResponse::from_snapshot(&snapshot))
     }
 
     pub async fn cancel_operation_job(&self, id: &str) -> RuntimeResult<OperationJobResponse> {
-        let id = parse_job_id(id)?;
-        let snapshot = self.inner.jobs.cancel(id).await?;
-        if snapshot.kind == JobKind::Scan {
-            return Err(RuntimeError::not_found(format!("operation job {id}")));
-        }
+        let snapshot = self.cancel_job(id, false).await?;
         Ok(OperationJobResponse::from_snapshot(&snapshot))
+    }
+
+    pub(super) async fn job_snapshot(&self, id: &str, is_scan: bool) -> RuntimeResult<JobSnapshot> {
+        let id = parse_job_id(id)?;
+        self.inner
+            .jobs
+            .get(id)
+            .await?
+            .filter(|snapshot| (snapshot.kind == JobKind::Scan) == is_scan)
+            .ok_or_else(|| RuntimeError::not_found(format!("job {id}")))
+    }
+
+    pub(super) async fn cancel_job(&self, id: &str, is_scan: bool) -> RuntimeResult<JobSnapshot> {
+        let snapshot = self.job_snapshot(id, is_scan).await?;
+        if snapshot.status.is_terminal() {
+            return Ok(snapshot);
+        }
+        Ok(self.inner.jobs.cancel(snapshot.id).await?)
     }
 
     pub async fn subscribe_job_events(

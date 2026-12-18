@@ -16,8 +16,8 @@ use axum::{
     routing::get,
 };
 use mkvo_infra_media_servers::{
-    MediaServerClient, MediaServerConfig, MediaServerDiscoveryClient, MediaServerKind,
-    MediaServerPathMapping, SecretString,
+    MediaServerClient, MediaServerConfig, MediaServerDiscoveryClient, MediaServerError,
+    MediaServerKind, MediaServerPathMapping, SecretString,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -110,6 +110,11 @@ async fn jellyfin_connection_and_libraries_round_trip_over_http() {
                     "ProductionYear":2024,
                     "Path":"/data/tv/Example Show",
                     "ImageTags":{"Primary":"poster-tag"}
+                },{
+                    "Id":"show-1",
+                    "Name":"Duplicate title",
+                    "Type":"Series",
+                    "Path":"/data/tv/Example Show"
                 }]}))
             }),
         )
@@ -194,6 +199,29 @@ async fn jellyfin_connection_and_libraries_round_trip_over_http() {
         .expect("poster artwork");
     assert_eq!(artwork.content_type, "image/jpeg");
     assert_eq!(artwork.bytes, vec![1, 2, 3, 4]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn poster_larger_than_the_download_limit_is_rejected() {
+    let router = Router::new().route(
+        "/Items/show-1/Images/Primary",
+        get(|| async {
+            (
+                [("content-type", "image/jpeg")],
+                vec![0_u8; 10 * 1024 * 1024 + 1],
+            )
+        }),
+    );
+    let (base, server) = start_stub(router).await;
+    let config = config(MediaServerKind::Jellyfin, &base);
+    let error = MediaServerDiscoveryClient::new()
+        .fetch_artwork(&config, "show-1", CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, MediaServerError::InvalidResponse { message, .. } if message.contains("10 MiB"))
+    );
     server.abort();
 }
 

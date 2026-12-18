@@ -261,6 +261,14 @@ export class HttpBackendClient implements BackendClient {
     return this.json<OperationJobResponse>("/api/mux/apply", "POST", request, "OperationJobResponse");
   }
 
+  discoverSubtitleFonts(request: MuxPreviewRequest): Promise<string[]> {
+    return this.json("/api/subtitles/fonts", "POST", request);
+  }
+
+  getAttachmentFontUsage(filePath: string): Promise<Record<string, string>> {
+    return this.json("/api/attachments/font-usage", "POST", { filePath });
+  }
+
   getOperationJob(id: string): Promise<OperationJobResponse> {
     return this.request<OperationJobResponse>(`/api/operations/${encodeURIComponent(id)}`, undefined, "OperationJobResponse");
   }

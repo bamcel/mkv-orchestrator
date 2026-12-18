@@ -30,6 +30,7 @@ import {
   testRenameProvider
 } from "../api";
 import type { SourceRoot, WebMediaServer, WebSettings, WebSettingsRequest } from "../api";
+import { folderPathKey } from "../lib/mediaPaths";
 import { FileBrowser } from "../components/FileBrowser";
 import SecuritySection from "../components/SecuritySection";
 import ffmpegLogo from "../assets/logos/ffmpeg.png";
@@ -1513,8 +1514,7 @@ function folderName(path: string): string {
 }
 
 function sameFolderPath(left: string, right: string): boolean {
-  return left.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
-    === right.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return folderPathKey(left) === folderPathKey(right);
 }
 
 function moveItem<T>(items: T[], from: number, to: number): T[] {

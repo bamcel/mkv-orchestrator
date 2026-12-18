@@ -2,14 +2,14 @@ use std::{ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
 
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncRead, AsyncReadExt},
     process::Command,
     sync::mpsc,
-    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const EVENT_LINE_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputStream {
@@ -129,6 +129,9 @@ impl ProcessRunner {
         if spec.executable.as_os_str().is_empty() {
             return Err(ProcessError::EmptyExecutable);
         }
+        if cancellation.is_cancelled() {
+            return Err(ProcessError::Cancelled);
+        }
 
         let mut command = Command::new(&spec.executable);
         command
@@ -163,53 +166,36 @@ impl ProcessRunner {
         let stdout = child.stdout.take().expect("stdout is configured as piped");
         let stderr = child.stderr.take().expect("stderr is configured as piped");
 
-        let stdout_task = capture_stream(
+        let stdout_capture = capture_stream(
             stdout,
             OutputStream::Stdout,
             spec.output_limit,
             events.clone(),
         );
-        let stderr_task = capture_stream(stderr, OutputStream::Stderr, spec.output_limit, events);
-
-        enum WaitResult {
-            Exited(std::process::ExitStatus),
-            Cancelled,
-            TimedOut(Duration),
-        }
-
-        let mut wait = Box::pin(child.wait());
-        let wait_result = if let Some(timeout) = spec.timeout {
-            tokio::select! {
-                result = &mut wait => WaitResult::Exited(result?),
-                () = cancellation.cancelled() => WaitResult::Cancelled,
-                () = tokio::time::sleep(timeout) => WaitResult::TimedOut(timeout),
-            }
-        } else {
-            tokio::select! {
-                result = &mut wait => WaitResult::Exited(result?),
-                () = cancellation.cancelled() => WaitResult::Cancelled,
+        let stderr_capture =
+            capture_stream(stderr, OutputStream::Stderr, spec.output_limit, events);
+        let collect = async { tokio::try_join!(child.wait(), stdout_capture, stderr_capture) };
+        let deadline = async {
+            if let Some(timeout) = spec.timeout {
+                tokio::time::sleep(timeout).await;
+                timeout
+            } else {
+                std::future::pending().await
             }
         };
-        drop(wait);
-
-        let exit_status = match wait_result {
-            WaitResult::Exited(status) => status,
-            WaitResult::Cancelled => {
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(ProcessError::Cancelled),
+            timeout = deadline => Err(ProcessError::TimedOut(timeout)),
+            result = collect => result.map_err(ProcessError::from),
+        };
+        let (exit_status, stdout, stderr) = match result {
+            Ok(output) => output,
+            Err(error) => {
                 terminate(&mut child).await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                return Err(ProcessError::Cancelled);
-            }
-            WaitResult::TimedOut(timeout) => {
-                terminate(&mut child).await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                return Err(ProcessError::TimedOut(timeout));
+                return Err(error);
             }
         };
-
-        let stdout = stdout_task.await??;
-        let stderr = stderr_task.await??;
         Ok(ProcessOutput {
             exit_code: exit_status.code(),
             stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
@@ -232,54 +218,83 @@ struct CapturedBytes {
     truncated: bool,
 }
 
-fn capture_stream<R>(
-    stream: R,
+async fn capture_stream(
+    mut stream: impl AsyncRead + Unpin,
     kind: OutputStream,
     limit: usize,
     events: Option<mpsc::Sender<ProcessEvent>>,
-) -> JoinHandle<Result<CapturedBytes, std::io::Error>>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stream);
-        let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
-        let mut line = Vec::new();
-        let mut truncated = false;
+) -> Result<CapturedBytes, std::io::Error> {
+    let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
+    let mut line = Vec::new();
+    let mut line_truncated = false;
+    let mut truncated = false;
+    let mut buffer = [0_u8; 8192];
 
-        loop {
-            line.clear();
-            let count = reader.read_until(b'\n', &mut line).await?;
-            if count == 0 {
-                break;
-            }
+    loop {
+        let count = stream.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        let chunk = &buffer[..count];
+        let remaining = limit - bytes.len();
+        bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+        truncated |= count > remaining;
 
-            if let Some(sender) = &events {
-                let text = String::from_utf8_lossy(&line)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned();
-                let _ = sender.try_send(ProcessEvent {
-                    stream: kind,
-                    line: text,
-                });
-            }
-
-            let remaining = limit.saturating_sub(bytes.len());
-            if remaining > 0 {
-                bytes.extend_from_slice(&line[..line.len().min(remaining)]);
-            }
-            if line.len() > remaining {
-                truncated = true;
+        if let Some(sender) = &events {
+            for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+                let remaining = EVENT_LINE_LIMIT - line.len();
+                line.extend_from_slice(&part[..part.len().min(remaining)]);
+                line_truncated |= part.len() > remaining;
+                if part.ends_with(b"\n") {
+                    send_line(sender, kind, &line, line_truncated);
+                    line.clear();
+                    line_truncated = false;
+                }
             }
         }
+    }
+    if let Some(sender) = &events
+        && !line.is_empty()
+    {
+        send_line(sender, kind, &line, line_truncated);
+    }
+    Ok(CapturedBytes { bytes, truncated })
+}
 
-        Ok(CapturedBytes { bytes, truncated })
-    })
+fn send_line(
+    sender: &mpsc::Sender<ProcessEvent>,
+    stream: OutputStream,
+    bytes: &[u8],
+    truncated: bool,
+) {
+    let mut line = String::from_utf8_lossy(bytes)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    if truncated {
+        line.push('…');
+    }
+    let _ = sender.try_send(ProcessEvent { stream, line });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capture_bounds_long_lines_and_preserves_later_events() {
+        let (sender, mut receiver) = mpsc::channel(3);
+        let mut output = vec![b'x'; EVENT_LINE_LIMIT + 5];
+        output.extend_from_slice(b"\r\nlast line");
+        let captured = capture_stream(output.as_slice(), OutputStream::Stdout, 3, Some(sender))
+            .await
+            .unwrap();
+        assert_eq!(captured.bytes, b"xxx");
+        assert!(captured.truncated);
+        let first = receiver.try_recv().unwrap();
+        assert_eq!(first.line.chars().count(), EVENT_LINE_LIMIT + 1);
+        assert!(first.line.ends_with('…'));
+        assert_eq!(receiver.try_recv().unwrap().line, "last line");
+    }
 
     #[test]
     fn process_spec_preserves_argument_boundaries() {

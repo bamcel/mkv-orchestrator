@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
 
 import { countCompletedRenameRows, RenamePage } from "./RenamePage";
 import { MediaLibraryProvider, useMediaLibrary } from "../state/MediaLibraryContext";
 import { renderWithBackend } from "../test/render";
-import type { MediaFileRow } from "../api";
+import { ApiError } from "../backend/error";
+import type { MediaFileRow, RenamePreviewResponse, RenameScopeRow } from "../api";
+import type { RenameApplyRequest, RenamePreviewRequest, RenameScopesRequest } from "../backend/client";
 
 function mediaFile(fileName: string): MediaFileRow {
   return {
@@ -193,6 +195,146 @@ describe("rename episode scope", () => {
     await user.click(all);
     expect(all).toBeChecked();
     expect(seasonSix).not.toBeChecked();
+  });
+});
+
+function renamePlan(names: string[], id: string, review = false): RenamePreviewResponse {
+  return {
+    items: names.map((name, index) => ({
+      selected: true, sourcePath: mediaFile(name).path, currentFileName: name,
+      newFileName: `${id} ${name}`, episodeName: `Episode ${index + 1}`,
+      detected: review ? "Database order → S01E01" : "S01E01",
+      confidence: review ? "Review" : "High", status: "Ready", canApply: true
+    })),
+    scopes: [], summary: `${id} preview`, status: "Ready",
+    planId: id, planFingerprint: `${id}-fingerprint`, idempotencyKey: `${id}-key`
+  };
+}
+
+describe("rename preview consistency", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  });
+
+  it("ignores scopes from a result that finished loading after the new result", async () => {
+    const names = ["Unmatched.mkv"];
+    const first = { ...searchResult("series"), id: "first", displayName: "First result" };
+    const second = { ...searchResult("series"), id: "second", displayName: "Second result" };
+    let finishFirst!: (response: { scopes: RenameScopeRow[] }) => void;
+    const firstScopes = new Promise<{ scopes: RenameScopeRow[] }>((resolve) => { finishFirst = resolve; });
+    const loadRenameScopes = vi.fn(({ selectedResult }: RenameScopesRequest) => selectedResult.id === first.id
+      ? firstScopes
+      : Promise.resolve({ scopes: [{ key: "season:2", label: "Second result scope", isSelected: true }] }));
+    const buildRenamePreview = vi.fn(async ({ selectedResult }: RenamePreviewRequest) => renamePlan(names, String(selectedResult.id)));
+    const user = userEvent.setup();
+    renderWithBackend(<MediaLibraryProvider><Scan fileNames={names}/><RenamePage/></MediaLibraryProvider>, {
+      searchRenameMetadata: async () => ({ results: [first, second] }), loadRenameScopes, buildRenamePreview
+    });
+
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(loadRenameScopes).toHaveBeenCalledWith(expect.objectContaining({ selectedResult: first })));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Series/Movie" }), "1");
+    expect(await screen.findByRole("checkbox", { name: "Second result scope" })).toBeChecked();
+    expect(await screen.findByText("second Unmatched.mkv")).toBeInTheDocument();
+    await act(async () => finishFirst({ scopes: [{ key: "season:1", label: "First result scope", isSelected: true }] }));
+
+    expect(screen.queryByRole("checkbox", { name: "First result scope" })).not.toBeInTheDocument();
+    expect(buildRenamePreview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ selectedResult: second, scopeKeys: ["season:2"] }));
+  });
+
+  it("ignores a manual preview that returns after the episode scope changes", async () => {
+    const names = ["Unmatched.mkv"];
+    sessionStorage.setItem("mkvo.web.renameState", JSON.stringify({
+      searchResults: [searchResult("series")], scopeKeys: ["all"], scopeRows: [
+        { key: "all", label: "All episodes", isSelected: true },
+        { key: "season:2", label: "Season 2", isSelected: false }
+      ]
+    }));
+    let finishOldPreview!: (response: RenamePreviewResponse) => void;
+    const oldPreview = new Promise<RenamePreviewResponse>((resolve) => { finishOldPreview = resolve; });
+    const buildRenamePreview = vi.fn(({ scopeKeys }: RenamePreviewRequest) => scopeKeys?.includes("all")
+      ? oldPreview
+      : Promise.resolve(renamePlan(names, "current")));
+    const user = userEvent.setup();
+    renderWithBackend(<MediaLibraryProvider><Scan fileNames={names}/><RenamePage/></MediaLibraryProvider>, { buildRenamePreview });
+
+    await user.click(await screen.findByRole("button", { name: "Preview Summary" }));
+    await waitFor(() => expect(buildRenamePreview).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("checkbox", { name: "Season 2" }));
+    await user.click(screen.getByRole("button", { name: "Preview Summary" }));
+    const fileSelection = within(screen.getByLabelText("Rename file selection"));
+    expect(await fileSelection.findByText("current Unmatched.mkv")).toBeInTheDocument();
+    await act(async () => finishOldPreview(renamePlan(names, "stale")));
+
+    expect(fileSelection.getByText("current Unmatched.mkv")).toBeInTheDocument();
+    expect(fileSelection.queryByText("stale Unmatched.mkv")).not.toBeInTheDocument();
+  });
+
+  it("confirms and applies the displayed fallback plan with its reviewed selection", async () => {
+    const names = ["Unknown A.mkv", "Unknown B.mkv"];
+    const firstPlan = renamePlan(names, "reviewed", true);
+    const buildRenamePreview = vi.fn().mockResolvedValueOnce(firstPlan).mockResolvedValue(renamePlan(names, "unexpected"));
+    const applyRenamePreview = vi.fn(async ({ items }: RenameApplyRequest) => ({
+      items, summary: "complete", status: "complete"
+    }));
+    const user = userEvent.setup();
+    renderWithBackend(<MediaLibraryProvider><Scan fileNames={names}/><RenamePage/></MediaLibraryProvider>, {
+      searchRenameMetadata: async () => ({ results: [searchResult("series")] }),
+      loadRenameScopes: async () => ({ scopes: [{ key: "all", label: "All episodes", isSelected: true }] }),
+      buildRenamePreview, applyRenamePreview
+    });
+
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText("reviewed Unknown B.mkv");
+    const fileSelection = within(screen.getByLabelText("Rename file selection"));
+    const secondRow = fileSelection.getByText("reviewed Unknown B.mkv").closest("tr")!;
+    await user.click(within(secondRow).getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(screen.getByText("Unknown A.mkv → reviewed Unknown A.mkv (Database order → S01E01)")).toBeInTheDocument();
+    expect(applyRenamePreview).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Apply Anyway" }));
+    await waitFor(() => expect(applyRenamePreview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      planId: "reviewed", planFingerprint: "reviewed-fingerprint", idempotencyKey: "reviewed-key",
+      items: [firstPlan.items[0], { ...firstPlan.items[1], selected: false }]
+    })));
+    expect(buildRenamePreview).toHaveBeenCalledTimes(1);
+  });
+
+  it("builds a new plan after changing scope and requires a new preview if that plan expires", async () => {
+    const names = ["Unknown.mkv"];
+    const buildRenamePreview = vi.fn(async ({ scopeKeys }: RenamePreviewRequest) => (
+      renamePlan(names, scopeKeys?.includes("season:2") ? "season-two" : "original")
+    ));
+    const applyRenamePreview = vi.fn(async (_request: RenameApplyRequest) => {
+      throw new ApiError("The rename plan expired.", { code: "plan_expired" });
+    });
+    const user = userEvent.setup();
+    renderWithBackend(<MediaLibraryProvider><Scan fileNames={names}/><RenamePage/></MediaLibraryProvider>, {
+      searchRenameMetadata: async () => ({ results: [searchResult("series")] }),
+      loadRenameScopes: async () => ({ scopes: [
+        { key: "all", label: "All episodes", isSelected: true },
+        { key: "season:2", label: "Season 2", isSelected: false }
+      ] }),
+      buildRenamePreview, applyRenamePreview
+    });
+
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText("original Unknown.mkv");
+    await user.click(screen.getByRole("checkbox", { name: "Season 2" }));
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    await waitFor(() => expect(applyRenamePreview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ planId: "season-two" })));
+    expect(buildRenamePreview).toHaveBeenCalledTimes(2);
+    expect(buildRenamePreview).toHaveBeenLastCalledWith(expect.objectContaining({ scopeKeys: ["season:2"] }));
+    expect(await screen.findByText(/Build a new preview and review the filenames/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Preview Summary" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Changes" })).toBeEnabled());
+    expect(buildRenamePreview).toHaveBeenCalledTimes(3);
+    expect(applyRenamePreview).toHaveBeenCalledTimes(1);
   });
 });
 

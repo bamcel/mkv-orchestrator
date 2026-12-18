@@ -37,6 +37,10 @@ export interface ApplyPlanRequest {
   "idempotencyKey": string;
 }
 
+export interface AttachmentFontUsageRequest {
+  "filePath": string;
+}
+
 export interface BrowseFileSystemRequest {
   "path"?: string | null;
   "includeFiles": boolean;
@@ -876,6 +880,7 @@ export interface ContractTypes {
   ApiErrorCode: ApiErrorCode;
   AppStatus: AppStatus;
   ApplyPlanRequest: ApplyPlanRequest;
+  AttachmentFontUsageRequest: AttachmentFontUsageRequest;
   BrowseFileSystemRequest: BrowseFileSystemRequest;
   CurrentScanResponse: CurrentScanResponse;
   ExecutionSummary: ExecutionSummary;
@@ -1003,6 +1008,7 @@ export const contractSchemas: Record<ContractName, ContractSchema> = {
   ApiErrorCode: { kind: "union", variants: [{ kind: "literal", value: "invalid_request" }, { kind: "literal", value: "unauthorized_path" }, { kind: "literal", value: "not_found" }, { kind: "literal", value: "conflict" }, { kind: "literal", value: "plan_expired" }, { kind: "literal", value: "plan_stale" }, { kind: "literal", value: "plan_tampered" }, { kind: "literal", value: "tool_unavailable" }, { kind: "literal", value: "provider_unavailable" }, { kind: "literal", value: "cache_unavailable" }, { kind: "literal", value: "job_canceled" }, { kind: "literal", value: "job_failed" }, { kind: "literal", value: "rate_limited" }, { kind: "literal", value: "internal" }] },
   AppStatus: { kind: "object", fields: { "name": { optional: false, schema: { kind: "string" } }, "version": { optional: false, schema: { kind: "string" } }, "mediaRoot": { optional: false, schema: { kind: "string" } }, "configRoot": { optional: false, schema: { kind: "string" } }, "sourceRoots": { optional: false, schema: { kind: "array", item: { kind: "ref", name: "SourceRoot" } } }, "tools": { optional: false, schema: { kind: "array", item: { kind: "ref", name: "ToolStatus" } } }, "contractVersion": { optional: false, schema: { kind: "number", integer: true, unsigned: true } } }, flatten: [] },
   ApplyPlanRequest: { kind: "object", fields: { "planId": { optional: false, schema: { kind: "string" } }, "fingerprint": { optional: false, schema: { kind: "string" } }, "idempotencyKey": { optional: false, schema: { kind: "string" } } }, flatten: [] },
+  AttachmentFontUsageRequest: { kind: "object", fields: { "filePath": { optional: false, schema: { kind: "string" } } }, flatten: [] },
   BrowseFileSystemRequest: { kind: "object", fields: { "path": { optional: true, schema: { kind: "union", variants: [{ kind: "string" }, { kind: "null" }] } }, "includeFiles": { optional: false, schema: { kind: "boolean" } } }, flatten: [] },
   CurrentScanResponse: { kind: "object", fields: { "updatedUtc": { optional: true, schema: { kind: "union", variants: [{ kind: "string" }, { kind: "null" }] } }, "files": { optional: false, schema: { kind: "array", item: { kind: "ref", name: "MediaFileRow" } } }, "summary": { optional: false, schema: { kind: "ref", name: "ScanSummary" } }, "selectedPaths": { optional: false, schema: { kind: "array", item: { kind: "string" } } } }, flatten: [] },
   ExecutionSummary: { kind: "object", fields: { "workflow": { optional: false, schema: { kind: "ref", name: "JobKind" } }, "startedUtc": { optional: false, schema: { kind: "string" } }, "completedUtc": { optional: true, schema: { kind: "union", variants: [{ kind: "string" }, { kind: "null" }] } }, "counts": { optional: false, schema: { kind: "ref", name: "JobSummary" } }, "jobs": { optional: false, schema: { kind: "array", item: { kind: "ref", name: "JobSnapshot" } } } }, flatten: [] },

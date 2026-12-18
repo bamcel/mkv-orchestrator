@@ -19,6 +19,7 @@ import {
 } from "../api";
 import { SectionHeader } from "../components/SectionHeader";
 import { useMediaLibrary } from "../state/MediaLibraryContext";
+import { folderPathKey as normalizePath, mediaPathWithinSource } from "../lib/mediaPaths";
 
 type LibraryFilter = "all" | "matching" | "mismatch";
 
@@ -626,15 +627,8 @@ function isSeasonFolderName(value: string) {
 function titleKey(value: string) {
   return value.normalize("NFKD").toLocaleLowerCase().replace(/\s*\(\d{4}\)\s*$/, "").replace(/[^\p{L}\p{N}]+/gu, "").trim();
 }
-function normalizePath(path: string) {
-  return path.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLocaleLowerCase();
-}
 function filesForLibrarySource(files: MediaFileRow[], source: LibrarySourceOption) {
-  const roots = source.paths.map(normalizePath);
-  return files.filter((file) => {
-    const path = normalizePath(file.path);
-    return roots.some((root) => path === root || path.startsWith(`${root}/`));
-  });
+  return files.filter((file) => source.paths.some((root) => mediaPathWithinSource(file.path, root)));
 }
 function librarySnapshot(sourceId: string, files: MediaFileRow[], response: LibraryAuditResponse): LibraryViewSnapshot {
   return {
@@ -646,11 +640,7 @@ function librarySnapshot(sourceId: string, files: MediaFileRow[], response: Libr
 }
 function mergeTitleSnapshot(sourceId: string, title: LibraryTitle, files: MediaFileRow[], response: LibraryAuditResponse): LibraryViewSnapshot {
   const previous = libraryViewCache.get(sourceId);
-  const roots = title.seasons.map((season) => normalizePath(season.folderPath));
-  const isInTitle = (path: string) => {
-    const normalized = normalizePath(path);
-    return roots.some((root) => normalized === root || normalized.startsWith(`${root}/`));
-  };
+  const isInTitle = (path: string) => title.seasons.some((season) => mediaPathWithinSource(path, season.folderPath));
   const items = [
     ...(previous?.auditResult.items ?? []).filter((row) => !isInTitle(row.folderPath)),
     ...response.items

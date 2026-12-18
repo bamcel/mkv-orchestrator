@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 
@@ -53,4 +53,19 @@ it("builds a batch request from the user-arranged template order", async () => {
     selectedPaths: ["/media/01.mkv", "/media/02.mkv"],
     preserveOriginal: false
   });
+});
+
+it("sorts the displayed selection status", async () => {
+  localStorage.clear(); sessionStorage.clear();
+  const files = [file("01.mkv"), file("02.mkv"), file("03.mkv")];
+  const user = userEvent.setup();
+  renderWithBackend(<MediaLibraryProvider><Scan files={files}/><ReorderTracksPage/></MediaLibraryProvider>, {
+    setFileSelection: async (selectedPaths) => ({ files, selectedPaths, summary: { total: 3, mkv: 3, mp4: 0, failed: 0, cached: 0 } })
+  });
+
+  await user.click(await screen.findByRole("checkbox", { name: "Select 03.mkv" }));
+  await user.click(screen.getByRole("button", { name: "Sort by Status" }));
+  const table = within(screen.getByLabelText("Reorder Tracks file selection"));
+  const rows = table.getAllByRole("row").slice(1);
+  expect(rows.map((row) => within(row).getAllByRole("cell").at(-1)?.textContent)).toEqual(["Not selected", "Selected", "Template"]);
 });

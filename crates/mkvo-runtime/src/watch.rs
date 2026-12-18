@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use mkvo_application::scan::{SUPPORTED_MEDIA_EXTENSIONS, is_supported_media_path};
 use mkvo_application::{MediaEnumerationRequest, WatchChange, WatchChangeKind, WatchHealth};
 use mkvo_domain::AppSettings;
 use serde::{Deserialize, Serialize};
@@ -25,20 +26,10 @@ use crate::{RuntimeDependencies, RuntimeError, RuntimeResult, runtime::MkvoRunti
 /// Extensions the cache tracks. Kept in one place so watcher refreshes and
 /// folder scans agree on what counts as media.
 fn supported_extensions() -> BTreeSet<String> {
-    ["mkv", "mka", "webm", "mp4", "m4v"]
+    SUPPORTED_MEDIA_EXTENSIONS
         .into_iter()
         .map(str::to_owned)
         .collect()
-}
-
-fn is_supported_media(path: &Path) -> bool {
-    path.extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| {
-            supported_extensions()
-                .iter()
-                .any(|supported| supported.eq_ignore_ascii_case(extension))
-        })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -246,7 +237,7 @@ async fn prune(dependencies: &RuntimeDependencies, path: &Path) {
 
 /// Re-probe a single changed file and update its cache entry.
 async fn refresh(dependencies: &RuntimeDependencies, path: &Path, ignored: &BTreeSet<String>) {
-    if path.is_file() && !is_supported_media(path) {
+    if path.is_file() && !is_supported_media_path(path) {
         return;
     }
     let cancel = CancellationToken::new();
@@ -382,19 +373,4 @@ async fn reconcile_roots(
         }
     }
     tracing::info!(refreshed, "watch reconciliation complete");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_supported_media_extensions_refresh() {
-        assert!(is_supported_media(Path::new("a.mkv")));
-        assert!(is_supported_media(Path::new("a.MP4")));
-        assert!(is_supported_media(Path::new("a.m4v")));
-        assert!(!is_supported_media(Path::new("a.srt")));
-        assert!(!is_supported_media(Path::new("a.nfo")));
-        assert!(!is_supported_media(Path::new("a")));
-    }
 }

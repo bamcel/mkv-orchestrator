@@ -1,6 +1,7 @@
 import { createContext, type ReactNode, useContext, useEffect, useRef, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getOperationJob, type OperationJobResponse } from "../api";
+import { ApiError } from "../backend/error";
 
 const storageKey = "mkvo.web.activeOperationJob";
 const terminalStatuses = new Set(["Completed", "Failed", "Skipped", "Canceled"]);
@@ -20,11 +21,15 @@ const OperationJobContext = createContext<OperationJobContextValue | null>(null)
 
 function readActiveOperation(): ActiveOperation | null {
   try {
-    const stored = sessionStorage.getItem(storageKey);
-    return stored ? JSON.parse(stored) as ActiveOperation : null;
+    const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
+    return typeof stored?.id === "string" && stored.id.trim() && typeof stored.label === "string" ? stored : null;
   } catch {
     return null;
   }
+}
+
+function isUnavailableJob(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 404 || error.code === "not_found" || error.code === "invalid_request");
 }
 
 export function OperationJobProvider({ children }: { children: ReactNode }) {
@@ -33,9 +38,10 @@ export function OperationJobProvider({ children }: { children: ReactNode }) {
     queryKey: ["operation-job", activeOperation?.id],
     queryFn: () => getOperationJob(activeOperation!.id),
     enabled: activeOperation !== null,
+    retry: (count, error) => count < 1 && !isUnavailableJob(error),
     refetchInterval: (query) => {
       const job = query.state.data;
-      return job && terminalStatuses.has(job.status) ? false : 1000;
+      return isUnavailableJob(query.state.error) || (job && terminalStatuses.has(job.status)) ? false : 1000;
     }
   });
   const queryClient = useQueryClient();
@@ -46,10 +52,14 @@ export function OperationJobProvider({ children }: { children: ReactNode }) {
     refreshedJob.current = job.id;
     void queryClient.invalidateQueries({ queryKey: ["current-scan-files"] });
     void queryClient.invalidateQueries({ queryKey: ["propedit-template"] });
+    void queryClient.invalidateQueries({ queryKey: ["attachment-font-usage"] });
   }, [job, queryClient]);
-  const isRunning = Boolean(activeOperation && (!job || !terminalStatuses.has(job.status)));
+  const unavailable = isUnavailableJob(jobQuery.error);
+  const isRunning = Boolean(activeOperation && !unavailable && (!job || !terminalStatuses.has(job.status)));
   const statusText = useMemo(() => {
     if (!activeOperation) return null;
+    if (unavailable) return `${activeOperation.label}: job no longer available`;
+    if (jobQuery.error && (!job || !terminalStatuses.has(job.status))) return `${activeOperation.label}: retrying job status`;
     if (!job) return `${activeOperation.label}: checking job`;
     const finished = job.completed + job.failed + job.skipped;
     if (!terminalStatuses.has(job.status)) {
@@ -57,9 +67,9 @@ export function OperationJobProvider({ children }: { children: ReactNode }) {
       return `${activeOperation.label}: ${finished}/${job.total}${file}`;
     }
     if (job.status === "Completed") return `${activeOperation.label}: completed ${finished}/${job.total}`;
-    if (job.status === "Failed") return `${activeOperation.label}: failed`;
+    if (job.status === "Failed") return `${activeOperation.label}: ${job.error || "failed"}`;
     return `${activeOperation.label}: ${job.status.toLowerCase()}`;
-  }, [activeOperation, job]);
+  }, [activeOperation, job, jobQuery.error, unavailable]);
 
   const value = useMemo<OperationJobContextValue>(() => ({
     activeOperation,

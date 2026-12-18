@@ -300,6 +300,14 @@ export function buildMuxPreview(request: MuxPreviewRequest): Promise<MuxPreviewR
   return getBackendClient().buildMuxPreview(request);
 }
 
+export function discoverSubtitleFonts(request: MuxPreviewRequest): Promise<string[]> {
+  return getBackendClient().discoverSubtitleFonts(request);
+}
+
+export function getAttachmentFontUsage(filePath: string): Promise<Record<string, string>> {
+  return getBackendClient().getAttachmentFontUsage(filePath);
+}
+
 export function startMuxApply(request: MuxPreviewRequest): Promise<OperationJobResponse> {
   return getBackendClient().startMuxApply(request);
 }

@@ -14,6 +14,8 @@ use crate::{
     MediaEnumerationRequest, MediaProbe, MetadataCache,
 };
 
+pub use mkvo_domain::{SUPPORTED_MEDIA_EXTENSIONS, is_supported_media_path};
+
 const MEDIA_CACHE_RETENTION_DAYS: i64 = 7;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,6 +139,9 @@ impl ScanService {
 
         let mut roots = Vec::with_capacity(requested_sources.len());
         for source in requested_sources {
+            if cancel.is_cancelled() {
+                return Err(ApplicationError::Canceled);
+            }
             if source.trim().is_empty() {
                 continue;
             }
@@ -168,7 +173,7 @@ impl ScanService {
                 .map(|value| value.trim().to_lowercase())
                 .filter(|value| !value.is_empty())
                 .collect(),
-            supported_extensions: ["mkv", "mka", "webm", "mp4", "m4v"]
+            supported_extensions: SUPPORTED_MEDIA_EXTENSIONS
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<BTreeSet<_>>(),
@@ -250,6 +255,9 @@ impl ScanService {
                     outcome.skipped.push(ScanSkip { path, reason });
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(ApplicationError::Canceled);
         }
         outcome
             .files

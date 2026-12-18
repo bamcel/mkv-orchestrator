@@ -386,11 +386,11 @@ fn load_rename_payload(
 #[async_trait]
 impl OperationJournal for SqliteRepositories {
     async fn begin(&self, record: &JournalRecord) -> Result<(), PortError> {
-        save_journal(self, record).await
+        save_journal(self, record, true).await
     }
 
     async fn advance(&self, record: &JournalRecord) -> Result<(), PortError> {
-        save_journal(self, record).await
+        save_journal(self, record, false).await
     }
 
     async fn get(&self, key: &IdempotencyKey) -> Result<Option<JournalRecord>, PortError> {
@@ -434,6 +434,7 @@ impl OperationJournal for SqliteRepositories {
 async fn save_journal(
     repositories: &SqliteRepositories,
     record: &JournalRecord,
+    begin: bool,
 ) -> Result<(), PortError> {
     let record = record.clone();
     repositories
@@ -441,15 +442,21 @@ async fn save_journal(
             let payload = serde_json::to_string(&record)?;
             let step = i64::try_from(record.step).map_err(|_| StoreError::NumericOverflow)?;
             let connection = store.connection()?;
-            connection.execute(
+            let sql = if begin {
                 "INSERT INTO mutation_journal
                  (idempotency_key, plan_id, step, status, payload_json, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(idempotency_key) DO UPDATE SET plan_id=excluded.plan_id,
-                 step=excluded.step, status=excluded.status, payload_json=excluded.payload_json,
-                 updated_at_ms=excluded.updated_at_ms",
+                 ON CONFLICT(idempotency_key) DO NOTHING"
+            } else {
+                "UPDATE mutation_journal SET step = ?3, status = ?4,
+                 payload_json = ?5, updated_at_ms = ?6
+                 WHERE idempotency_key = ?1 AND plan_id = ?2"
+            };
+            let key = record.idempotency_key.to_string();
+            let changed = connection.execute(
+                sql,
                 params![
-                    record.idempotency_key.to_string(),
+                    key,
                     record.plan_id.to_string(),
                     step,
                     serde_json::to_string(&record.status)?,
@@ -457,6 +464,9 @@ async fn save_journal(
                     record.updated_utc.timestamp_millis(),
                 ],
             )?;
+            if changed == 0 {
+                return Err(StoreError::JournalConflict(key));
+            }
             Ok(())
         })
         .await
@@ -581,6 +591,7 @@ fn store_port_error(error: StoreError) -> PortError {
         StoreError::RevisionConflict { expected, actual } => PortError::Conflict(format!(
             "settings revision changed (expected {expected:?}, actual {actual})"
         )),
+        StoreError::JournalConflict(_) => PortError::Conflict(error.to_string()),
         StoreError::Sqlite(error)
             if matches!(
                 error.sqlite_error_code(),
@@ -638,6 +649,23 @@ mod tests {
             .expect("list")
             .expect("supported");
         assert_eq!(incomplete, [record.clone()]);
+
+        let mut conflicting = record.clone();
+        conflicting.plan_id = PlanId::new();
+        assert!(matches!(
+            OperationJournal::begin(&repositories, &conflicting).await,
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            OperationJournal::advance(&repositories, &conflicting).await,
+            Err(PortError::Conflict(_))
+        ));
+        assert_eq!(
+            OperationJournal::get(&repositories, &record.idempotency_key)
+                .await
+                .unwrap(),
+            Some(record.clone())
+        );
 
         record.status = mkvo_application::JournalStatus::Completed;
         OperationJournal::advance(&repositories, &record)

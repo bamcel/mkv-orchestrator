@@ -162,6 +162,8 @@ export interface OperationJobsClient {
 export interface RemuxClient {
   buildMuxPreview(request: MuxPreviewRequest): Promise<MuxPreviewResponse>;
   startMuxApply(request: MuxPreviewRequest): Promise<OperationJobResponse>;
+  discoverSubtitleFonts(request: MuxPreviewRequest): Promise<string[]>;
+  getAttachmentFontUsage(filePath: string): Promise<Record<string, string>>;
 }
 
 export interface PropertyEditClient {

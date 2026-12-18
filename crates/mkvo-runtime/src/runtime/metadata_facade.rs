@@ -1,4 +1,5 @@
 use mkvo_contracts::{RenameProviderTestResponse, RenameScopeRow};
+use mkvo_domain::MetadataProvider;
 use tokio_util::sync::CancellationToken;
 
 use super::{MkvoRuntime, parse_provider, rename_search_result};
@@ -32,24 +33,13 @@ impl MkvoRuntime {
         &self,
         request: RenameScopesRequest,
     ) -> RuntimeResult<Vec<RenameScopeRow>> {
-        let provider = request
-            .provider
-            .as_deref()
-            .map(parse_provider)
-            .transpose()?
-            .unwrap_or(
-                self.settings_service()
-                    .load()
-                    .await?
-                    .settings
-                    .rename
-                    .provider,
-            );
+        let provider = self
+            .rename_provider_for_result(&request.selected_result, request.provider.as_deref())
+            .await?;
         let episodes = self
             .load_rename_episodes(
                 provider,
                 &request.selected_result.media_id(),
-                &request.selected_result.name,
                 request.language.as_deref(),
             )
             .await?;
@@ -67,6 +57,26 @@ impl MkvoRuntime {
             is_selected: false,
         }));
         Ok(scopes)
+    }
+
+    pub(crate) async fn rename_provider_for_result(
+        &self,
+        result: &RenameSearchResult,
+        requested: Option<&str>,
+    ) -> RuntimeResult<MetadataProvider> {
+        if !result.provider.trim().is_empty() {
+            return parse_provider(&result.provider);
+        }
+        if let Some(provider) = requested {
+            return parse_provider(provider);
+        }
+        Ok(self
+            .settings_service()
+            .load()
+            .await?
+            .settings
+            .rename
+            .provider)
     }
 
     pub async fn test_rename_provider(

@@ -269,14 +269,14 @@ pub enum VisualState {
     Muted,
 }
 
+pub const SUPPORTED_MEDIA_EXTENSIONS: [&str; 5] = ["mkv", "mka", "webm", "mp4", "m4v"];
+
 #[must_use]
 pub fn is_supported_media_path(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("mkv")
-            || extension.eq_ignore_ascii_case("mka")
-            || extension.eq_ignore_ascii_case("webm")
-            || extension.eq_ignore_ascii_case("mp4")
-            || extension.eq_ignore_ascii_case("m4v")
+        SUPPORTED_MEDIA_EXTENSIONS
+            .iter()
+            .any(|supported| extension.eq_ignore_ascii_case(supported))
     })
 }
 

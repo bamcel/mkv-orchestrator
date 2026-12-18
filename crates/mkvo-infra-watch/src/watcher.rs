@@ -219,8 +219,15 @@ async fn debounce_native_events(
             raw = raw_receiver.recv() => {
                 let Some(raw) = raw else { break; };
                 match raw {
+                    Ok(event) if event.need_rescan() => {
+                        pending.clear();
+                        if sender.send(WatchEvent { kind: WatchEventKind::RescanRequired, paths: Vec::new() }).await.is_err() {
+                            break;
+                        }
+                    }
                     Ok(event) => queue_notify_event(event, media_only, &mut pending),
                     Err(error) => {
+                        pending.clear();
                         tracing::warn!(%error, "filesystem watcher reported an error; reconciliation required");
                         if sender.send(WatchEvent { kind: WatchEventKind::RescanRequired, paths: Vec::new() }).await.is_err() {
                             break;
@@ -229,10 +236,11 @@ async fn debounce_native_events(
                 }
             }
             _ = tick.tick() => {
-                if overflowed.swap(false, Ordering::AcqRel)
-                    && sender.send(WatchEvent { kind: WatchEventKind::RescanRequired, paths: Vec::new() }).await.is_err()
-                {
-                    return;
+                if overflowed.swap(false, Ordering::AcqRel) {
+                    pending.clear();
+                    if sender.send(WatchEvent { kind: WatchEventKind::RescanRequired, paths: Vec::new() }).await.is_err() {
+                        return;
+                    }
                 }
                 let now = Instant::now();
                 let ready: Vec<_> = pending
@@ -269,8 +277,13 @@ fn queue_notify_event(
         EventKind::Any | EventKind::Other | EventKind::Access(_) => return,
     };
     let at = Instant::now();
+    let is_file = matches!(
+        event.kind,
+        EventKind::Create(notify::event::CreateKind::File)
+            | EventKind::Remove(notify::event::RemoveKind::File)
+    );
     for path in event.paths {
-        if media_only && path.extension().is_some() && !is_supported_media_path(&path) {
+        if media_only && is_file && !is_supported_media_path(&path) {
             continue;
         }
         pending.insert(path, (kind, at));
@@ -284,6 +297,7 @@ async fn poll_loop(
     cancellation: CancellationToken,
 ) {
     let mut interval = tokio::time::interval(options.poll_interval.max(Duration::from_secs(1)));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     loop {
         tokio::select! {
@@ -332,13 +346,49 @@ mod tests {
         queue_notify_event(
             Event {
                 kind: EventKind::Create(notify::event::CreateKind::File),
-                paths: vec![PathBuf::from("cover.jpg"), PathBuf::from("episode.mkv")],
+                paths: vec![PathBuf::from("cover.jpg"), PathBuf::from("episode.WEBM")],
                 attrs: notify::event::EventAttributes::new(),
             },
             true,
             &mut pending,
         );
-        assert_eq!(pending.len(), 1);
-        assert!(pending.contains_key(&PathBuf::from("episode.mkv")));
+        queue_notify_event(
+            Event::new(EventKind::Remove(notify::event::RemoveKind::Folder))
+                .add_path(PathBuf::from("Show.Name")),
+            true,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains_key(&PathBuf::from("episode.WEBM")));
+        assert!(pending.contains_key(&PathBuf::from("Show.Name")));
+    }
+
+    #[tokio::test]
+    async fn native_rescan_flag_triggers_immediate_reconciliation() {
+        let (raw_tx, raw_rx) = mpsc::channel(2);
+        let (events_tx, mut events_rx) = mpsc::channel(2);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(debounce_native_events(
+            raw_rx,
+            events_tx,
+            cancel.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        raw_tx
+            .send(Ok(
+                Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+            ))
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.kind, WatchEventKind::RescanRequired);
+        cancel.cancel();
+        task.await.unwrap();
     }
 }

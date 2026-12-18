@@ -26,6 +26,8 @@ pub struct ServerConfig {
     pub auth_username: String,
     pub secure_cookies: bool,
     pub provider_secret_overrides: BTreeMap<String, String>,
+    pub scan_worker_limit: Option<usize>,
+    pub edit_worker_limit: Option<usize>,
     pub request_body_limit_bytes: usize,
     pub graceful_shutdown_seconds: u64,
 }
@@ -55,6 +57,10 @@ impl ServerConfig {
             get("MKVO_GRACEFUL_SHUTDOWN_SECONDS"),
             15,
         )?;
+        let scan_worker_limit =
+            parse_worker_limit("MKVO_SCAN_WORKERS", get("MKVO_SCAN_WORKERS"), 8)?;
+        let edit_worker_limit =
+            parse_worker_limit("MKVO_EDIT_WORKERS", get("MKVO_EDIT_WORKERS"), 6)?;
 
         let source_roots = parse_source_roots(get("MKVO_SOURCE_ROOTS").as_deref(), &media_root)?;
         let legacy_mode = get("MKVO_AUTH_MODE");
@@ -129,10 +135,26 @@ impl ServerConfig {
             auth_username,
             secure_cookies,
             provider_secret_overrides,
+            scan_worker_limit,
+            edit_worker_limit,
             request_body_limit_bytes,
             graceful_shutdown_seconds,
         })
     }
+}
+
+fn parse_worker_limit(name: &str, value: Option<String>, max: usize) -> Result<Option<usize>> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .map(|workers| workers.clamp(1, max))
+                .map_err(|error| anyhow!("{name} must be a nonnegative integer: {error}"))
+        })
+        .transpose()
 }
 
 fn parse_bool(name: &str, value: Option<String>) -> Result<Option<bool>> {
@@ -350,12 +372,16 @@ mod tests {
         let values = BTreeMap::from([
             ("MKVO_REQUEST_BODY_LIMIT_BYTES", "4096"),
             ("MKVO_GRACEFUL_SHUTDOWN_SECONDS", "7"),
+            ("MKVO_SCAN_WORKERS", " 10 "),
+            ("MKVO_EDIT_WORKERS", "0"),
         ]);
         let config =
             ServerConfig::from_lookup(|key| values.get(key).map(ToString::to_string)).unwrap();
 
         assert_eq!(config.request_body_limit_bytes, 4096);
         assert_eq!(config.graceful_shutdown_seconds, 7);
+        assert_eq!(config.scan_worker_limit, Some(8));
+        assert_eq!(config.edit_worker_limit, Some(1));
     }
 
     #[test]

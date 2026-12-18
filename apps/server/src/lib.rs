@@ -30,6 +30,12 @@ pub fn build_runtime(config: &ServerConfig) -> RuntimeResult<MkvoRuntime> {
     let mut builder = MkvoRuntimeBuilder::new(&config.media_root, &config.config_dir)
         .app_name("MKV Orchestrator Web")
         .version(env!("CARGO_PKG_VERSION"));
+    if let Some(workers) = config.scan_worker_limit {
+        builder = builder.scan_worker_limit(workers);
+    }
+    if let Some(workers) = config.edit_worker_limit {
+        builder = builder.edit_worker_limit(workers);
+    }
     for (key, value) in &config.provider_secret_overrides {
         builder = builder.secret_override(key.clone(), value.clone());
     }
@@ -167,6 +173,8 @@ mod tests {
                 secure_cookies: false,
                 auth,
                 provider_secret_overrides,
+                scan_worker_limit: None,
+                edit_worker_limit: None,
                 request_body_limit_bytes: 1024,
                 graceful_shutdown_seconds: 1,
             });

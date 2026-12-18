@@ -54,9 +54,13 @@ pub fn natural_compare(left: &str, right: &str) -> Ordering {
         }
     }
 
-    left.encode_utf16()
-        .count()
-        .cmp(&right.encode_utf16().count())
+    (left_index < left_chars.len())
+        .cmp(&(right_index < right_chars.len()))
+        .then_with(|| {
+            left.encode_utf16()
+                .count()
+                .cmp(&right.encode_utf16().count())
+        })
 }
 
 /// Sort owned strings using [`natural_compare`].
@@ -145,6 +149,26 @@ mod tests {
                 "Show S2E2 Part 10",
                 "Show S2E10 Part 1",
                 "Show S10E1 Part 1",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_numeric_prefix_sorts_before_the_same_number_with_a_suffix() {
+        assert_order(
+            &[
+                "Episode 1B",
+                "Episode 0001",
+                "Episode 1A",
+                "Episode 01",
+                "Episode 1",
+            ],
+            &[
+                "Episode 1",
+                "Episode 01",
+                "Episode 0001",
+                "Episode 1A",
+                "Episode 1B",
             ],
         );
     }

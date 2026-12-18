@@ -13,6 +13,16 @@
 
 use std::path::{Path, PathBuf};
 
+/// Recognize Windows paths supplied by the host or by a remote media server.
+#[must_use]
+pub fn is_windows_path(path: &str) -> bool {
+    cfg!(windows)
+        || path.starts_with(r"\\")
+        || (path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && path.as_bytes().get(1) == Some(&b':')
+            && matches!(path.as_bytes().get(2), Some(b'/' | b'\\')))
+}
+
 /// Strip the Windows extended-length prefix when the result is still a valid
 /// path. Non-Windows paths and device paths are returned unchanged.
 #[must_use]

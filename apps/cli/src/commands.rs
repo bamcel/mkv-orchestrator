@@ -1,12 +1,12 @@
 //! The four verbs, each driving the shared runtime rather than its own logic.
 
 use anyhow::{Context, Result, bail};
-use mkvo_contracts::{MediaFileRow, PropEditTrackConfigRow, ScanRequest, TitleEditMode};
-use mkvo_runtime::MkvoRuntime;
+use mkvo_contracts::{MediaFileRow, ScanRequest, TitleEditMode};
 use mkvo_runtime::compat::{
-    PropEditPreviewRequest, PropEditTemplateRequest, RenameApplyRequest, RenamePreviewRequest,
-    RenameSearchRequest,
+    PropEditPreviewRequest, PropEditPreviewResponse, RenameApplyRequest, RenamePreviewRequest,
+    RenamePreviewResponse, RenameSearchRequest,
 };
+use mkvo_runtime::{AllTrackEditIntent, MkvoRuntime, TrackKind};
 
 use crate::cli::{CleanupArgs, RenameArgs, ScanArgs, ToolArgs};
 use crate::{EXIT_NOTHING_TO_DO, EXIT_OK};
@@ -79,50 +79,44 @@ pub async fn scan(runtime: &MkvoRuntime, args: ScanArgs) -> Result<u8> {
     Ok(EXIT_OK)
 }
 
-/// Applies the requested edits to one set of track rows.
-///
-/// Edits are positional: row 1 is every file's first track of that kind, which
-/// is how the app's bulk editor works too.
-fn edit_rows(rows: &mut [PropEditTrackConfigRow], clear_names: bool, language: Option<&str>) {
-    for row in rows {
-        if clear_names {
-            row.edited_name = String::new();
-        }
-        if let Some(code) = language {
-            row.edited_language = code.to_owned();
-        }
-    }
-}
-
 pub async fn cleanup(runtime: &MkvoRuntime, args: CleanupArgs) -> Result<u8> {
     let files = scan_folder(runtime, &args.path, &args.ignore, false, &args.tools).await?;
     if files.is_empty() {
-        println!("Planned 0 cleanup action(s).");
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&PropEditPreviewResponse {
+                    actions: Vec::new(),
+                    skipped: Vec::new(),
+                    no_change: Vec::new(),
+                    summary: "0 action(s), 0 skipped, 0 no-change".into(),
+                    status: "Track-properties preview ready".into(),
+                    plan_id: None,
+                    plan_fingerprint: None,
+                    idempotency_key: None,
+                })?
+            );
+        } else {
+            println!("Planned 0 cleanup action(s).");
+        }
         return Ok(EXIT_NOTHING_TO_DO);
     }
 
-    // Track layout is taken from the first file and applied across the set,
-    // matching how the UI templates a bulk edit.
-    let template = runtime
-        .load_propedit_template(PropEditTemplateRequest {
-            files: files.clone(),
-            template_path: Some(files[0].path.clone()),
-        })
-        .await
-        .context("could not read the track layout of the first file")?;
-
-    let mut audio_tracks = template.audio_tracks;
-    let mut subtitle_tracks = template.subtitle_tracks;
-    edit_rows(
-        &mut audio_tracks,
-        args.remove_audio_titles,
-        args.set_audio_language.as_deref(),
-    );
-    edit_rows(
-        &mut subtitle_tracks,
-        args.remove_subtitle_titles,
-        args.set_subtitle_language.as_deref(),
-    );
+    let all_track_edits = [
+        AllTrackEditIntent {
+            kind: TrackKind::Audio,
+            clear_name: args.remove_audio_titles,
+            language: args.set_audio_language,
+        },
+        AllTrackEditIntent {
+            kind: TrackKind::Subtitle,
+            clear_name: args.remove_subtitle_titles,
+            language: args.set_subtitle_language,
+        },
+    ]
+    .into_iter()
+    .filter(|edit| edit.clear_name || edit.language.is_some())
+    .collect();
 
     // Built once and reused: apply replays the same request with the plan
     // fields the preview issued, so the bytes that were previewed are the bytes
@@ -130,7 +124,7 @@ pub async fn cleanup(runtime: &MkvoRuntime, args: CleanupArgs) -> Result<u8> {
     let request = PropEditPreviewRequest {
         selected_paths: files.iter().map(|file| file.path.clone()).collect(),
         files,
-        template_path: Some(template.template_path),
+        template_path: None,
         container_title_mode: if args.keep_container_title {
             TitleEditMode::Keep
         } else {
@@ -145,8 +139,8 @@ pub async fn cleanup(runtime: &MkvoRuntime, args: CleanupArgs) -> Result<u8> {
         custom_video_title: String::new(),
         video_track_language: None,
         selected_default_video: String::new(),
-        audio_tracks,
-        subtitle_tracks,
+        audio_tracks: Vec::new(),
+        subtitle_tracks: Vec::new(),
         // Left blank so existing default and forced flags are kept; the retired
         // CLI had no switch for them either.
         selected_default_audio: String::new(),
@@ -158,7 +152,9 @@ pub async fn cleanup(runtime: &MkvoRuntime, args: CleanupArgs) -> Result<u8> {
         idempotency_key: None,
     };
 
-    let preview = runtime.build_propedit_preview(request.clone()).await?;
+    let preview = runtime
+        .build_propedit_preview_with_all_track_edits(request.clone(), all_track_edits)
+        .await?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&preview)?);
@@ -189,11 +185,16 @@ pub async fn cleanup(runtime: &MkvoRuntime, args: CleanupArgs) -> Result<u8> {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             job = runtime.get_operation_job(&job.id).await?;
         }
-        println!(
+        let summary = format!(
             "Apply {:?}: {} done, {} failed, {} skipped.",
             job.status, job.completed, job.failed, job.skipped
         );
-        if job.status != mkvo_contracts::JobStatus::Completed {
+        if args.json {
+            eprintln!("{summary}");
+        } else {
+            println!("{summary}");
+        }
+        if job.status != mkvo_contracts::JobStatus::Completed || job.failed > 0 {
             bail!(
                 "property edits did not complete: {}",
                 if job.error.is_empty() {
@@ -211,7 +212,24 @@ pub async fn cleanup(runtime: &MkvoRuntime, args: CleanupArgs) -> Result<u8> {
 pub async fn rename(runtime: &MkvoRuntime, args: RenameArgs) -> Result<u8> {
     let files = scan_folder(runtime, &args.path, &args.ignore, false, &args.tools).await?;
     if files.is_empty() {
-        println!("Rename plan: 0 rename(s), 0 skip(s).");
+        if !args.json {
+            println!("Rename plan: 0 rename(s), 0 skip(s).");
+        } else if args.list_matches {
+            println!("[]");
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&RenamePreviewResponse {
+                    items: Vec::new(),
+                    summary: "0 rename(s), 0 skip(s)".into(),
+                    scopes: Vec::new(),
+                    status: "Rename preview ready".into(),
+                    plan_id: None,
+                    plan_fingerprint: None,
+                    idempotency_key: None,
+                })?
+            );
+        }
         return Ok(EXIT_NOTHING_TO_DO);
     }
 
@@ -263,7 +281,7 @@ pub async fn rename(runtime: &MkvoRuntime, args: RenameArgs) -> Result<u8> {
         bail!("no provider match for `{query}`; try --query or --provider");
     }
     let selected = matches
-        .get(args.pick.saturating_sub(1))
+        .get(args.pick.get() - 1)
         .with_context(|| {
             format!(
                 "--pick {} is out of range, {} match(es)",
@@ -301,7 +319,7 @@ pub async fn rename(runtime: &MkvoRuntime, args: RenameArgs) -> Result<u8> {
         }
     }
 
-    if args.apply {
+    if args.apply && renames > 0 {
         let applied = runtime
             .apply_rename_preview(RenameApplyRequest {
                 items: preview.items.clone(),
@@ -312,7 +330,11 @@ pub async fn rename(runtime: &MkvoRuntime, args: RenameArgs) -> Result<u8> {
                 idempotency_key: preview.idempotency_key,
             })
             .await?;
-        println!("Applied: {}", applied.summary);
+        if args.json {
+            eprintln!("Applied: {}", applied.summary);
+        } else {
+            println!("Applied: {}", applied.summary);
+        }
     }
 
     // Nothing renameable is not a failure, but a script should be able to tell.

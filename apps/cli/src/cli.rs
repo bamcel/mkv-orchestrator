@@ -3,7 +3,7 @@
 //! Kept deliberately close to the retired .NET CLI: the same four verbs, the
 //! same flag names, and the same exit codes, so existing scripts keep working.
 
-use std::path::PathBuf;
+use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 
@@ -134,8 +134,8 @@ pub struct RenameArgs {
     pub language: Option<String>,
 
     /// Which search result to use, 1-based. Defaults to the first.
-    #[arg(long, value_name = "N", default_value_t = 1)]
-    pub pick: usize,
+    #[arg(long, value_name = "N", default_value = "1")]
+    pub pick: NonZeroUsize,
 
     /// List the matches and stop, so a script can choose deliberately.
     #[arg(long)]

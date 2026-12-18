@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use mkvo_domain::{
     IdempotencyKey, MediaFile, OperationKind, OperationPlan, PlanConflict, PlanConflictKind,
     PlanContext, PropertyEditPlan, PropertyEditPlanItem, PropertyEditPlanPayload, PropertyMutation,
@@ -19,6 +19,8 @@ pub struct PropertyEditPlanRequest {
     pub video_track_name: TextEdit,
     #[serde(default)]
     pub track_edits: Vec<TrackEditIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_track_edits: Vec<AllTrackEditIntent>,
     #[serde(default)]
     pub authorized_roots: Vec<PathBuf>,
     /// Access state of each source file, keyed by portable path. Gathered by
@@ -68,6 +70,31 @@ pub struct TrackEditIntent {
     pub forced: Option<bool>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllTrackEditIntent {
+    pub kind: TrackKind,
+    pub clear_name: bool,
+    pub language: Option<String>,
+}
+
+impl AllTrackEditIntent {
+    fn at(&self, ordinal: u32) -> TrackEditIntent {
+        TrackEditIntent {
+            kind: self.kind,
+            ordinal,
+            name: if self.clear_name {
+                TextEdit::Delete
+            } else {
+                TextEdit::Keep
+            },
+            language: self.language.clone(),
+            default: None,
+            forced: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PropertyEditPlanner;
 
@@ -81,10 +108,22 @@ impl PropertyEditPlanner {
                 "property preview requires at least one file".to_owned(),
             ));
         }
-        if request.expires_in_seconds == 0 {
-            return Err(ApplicationError::InvalidRequest(
-                "property plan expiration must be positive".to_owned(),
-            ));
+        let now = Utc::now();
+        let expires_at = crate::plan_expiry(now, request.expires_in_seconds, "property")?;
+        let mut all_kinds = BTreeSet::new();
+        for edit in &request.all_track_edits {
+            if !all_kinds.insert(edit.kind)
+                || request
+                    .track_edits
+                    .iter()
+                    .any(|track| track.kind == edit.kind)
+            {
+                return Err(ApplicationError::InvalidRequest(format!(
+                    "overlapping property edits for {:?} tracks",
+                    edit.kind
+                )));
+            }
+            validate_track_intents(&[edit.at(1)])?;
         }
         validate_track_intents(&request.track_edits)?;
 
@@ -109,15 +148,13 @@ impl PropertyEditPlanner {
                 .collect(),
             attributes: BTreeMap::new(),
         };
-        let now = Utc::now();
-        let ttl = i64::try_from(request.expires_in_seconds).unwrap_or(i64::MAX);
         OperationPlan::new(
             OperationKind::PropertyEdit,
             &request,
             payload,
             context,
             now,
-            now + Duration::seconds(ttl),
+            expires_at,
             request.idempotency_key.clone(),
         )
         .map_err(|error| ApplicationError::Internal(error.to_string()))
@@ -150,6 +187,19 @@ fn build_item(
     file: &MediaFile,
     request: &PropertyEditPlanRequest,
 ) -> ApplicationResult<PropertyEditPlanItem> {
+    let extension = file.extension();
+    if extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("m4v") {
+        return Ok(PropertyEditPlanItem {
+            path: file.path.clone(),
+            source_fingerprint: file.fingerprint.clone(),
+            mutations: Vec::new(),
+            conflicts: vec![PlanConflict::blocking(
+                PlanConflictKind::UnsupportedInput,
+                "Remux MP4 media to Matroska before editing track properties",
+                Some(file.path.clone()),
+            )],
+        });
+    }
     let mut mutations = Vec::new();
     let mut conflicts = Vec::new();
     if !request.authorized_roots.is_empty()
@@ -195,15 +245,22 @@ fn build_item(
         {
             let selector = TrackSelector::new(TrackKind::Video, 1)
                 .map_err(|error| ApplicationError::Internal(error.to_string()))?;
-            let video_name = if matches!(request.video_track_name, TextEdit::FromSeasonEpisodeTitle) {
-                let numbers = file.episode.as_ref().and_then(|episode| episode.season.zip(episode.episode))
+            let video_name = if matches!(request.video_track_name, TextEdit::FromSeasonEpisodeTitle)
+            {
+                let numbers = file
+                    .episode
+                    .as_ref()
+                    .and_then(|episode| episode.season.zip(episode.episode))
                     .or_else(|| crate::parse_season_episode(&file_stem));
                 match numbers {
-                    Some((season, episode)) if !episode_title.is_empty() =>
-                        TextEdit::Set(format!("S{season:02}E{episode:02} - {episode_title}")),
+                    Some((season, episode)) if !episode_title.is_empty() => {
+                        TextEdit::Set(format!("S{season:02}E{episode:02} - {episode_title}"))
+                    }
                     _ => TextEdit::Keep,
                 }
-            } else { request.video_track_name.clone() };
+            } else {
+                request.video_track_name.clone()
+            };
             add_track_name_edit(
                 &video_name,
                 video.name.as_deref(),
@@ -221,7 +278,19 @@ fn build_item(
         }
     }
 
-    for edit in &request.track_edits {
+    let all_track_edits = request
+        .all_track_edits
+        .iter()
+        .flat_map(|edit| {
+            let count = file
+                .tracks
+                .iter()
+                .filter(|track| track.kind == edit.kind)
+                .count();
+            (1..=u32::try_from(count).unwrap_or(u32::MAX)).map(|ordinal| edit.at(ordinal))
+        })
+        .collect::<Vec<_>>();
+    for edit in request.track_edits.iter().chain(&all_track_edits) {
         let selector = TrackSelector::new(edit.kind, edit.ordinal)
             .map_err(|error| ApplicationError::InvalidRequest(error.to_string()))?;
         let track = file
@@ -239,7 +308,10 @@ fn build_item(
         };
         let resolved_name = match &edit.name {
             TextEdit::FromTrackLanguage => TextEdit::Set(language_display_name(
-                edit.language.as_deref().or(track.language.as_deref()).unwrap_or("und"),
+                edit.language
+                    .as_deref()
+                    .or(track.language.as_deref())
+                    .unwrap_or("und"),
             )),
             TextEdit::FromTrackMetadata => {
                 TextEdit::Set(metadata_track_name(track, edit.language.as_deref()))
@@ -318,7 +390,8 @@ fn episode_title_for_file(file: &MediaFile, file_stem: &str) -> String {
         while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
             cursor += 1;
         }
-        if cursor == season_start || cursor >= bytes.len() || !matches!(bytes[cursor], b'e' | b'E') {
+        if cursor == season_start || cursor >= bytes.len() || !matches!(bytes[cursor], b'e' | b'E')
+        {
             continue;
         }
         cursor += 1;
@@ -356,7 +429,9 @@ fn add_container_edit(
                 value: file_stem.to_owned(),
             });
         }
-        TextEdit::FromEpisodeTitle if !episode_title.is_empty() && current != Some(episode_title) => {
+        TextEdit::FromEpisodeTitle
+            if !episode_title.is_empty() && current != Some(episode_title) =>
+        {
             mutations.push(PropertyMutation::SetContainerTitle {
                 value: episode_title.to_owned(),
             });
@@ -365,7 +440,8 @@ fn add_container_edit(
         | TextEdit::FromTrackChannels
         | TextEdit::FromTrackLanguage
         | TextEdit::FromTrackCodecChannels
-        | TextEdit::FromSeasonEpisodeTitle | TextEdit::FromEpisodeTitle => {}
+        | TextEdit::FromSeasonEpisodeTitle
+        | TextEdit::FromEpisodeTitle => {}
         TextEdit::Set(value) if current != Some(value.as_str()) => {
             mutations.push(PropertyMutation::SetContainerTitle {
                 value: value.clone(),
@@ -481,7 +557,9 @@ fn add_track_name_edit(
                 value: file_stem.to_owned(),
             });
         }
-        TextEdit::FromEpisodeTitle if !episode_title.is_empty() && current != Some(episode_title) => {
+        TextEdit::FromEpisodeTitle
+            if !episode_title.is_empty() && current != Some(episode_title) =>
+        {
             mutations.push(PropertyMutation::SetTrackName {
                 selector,
                 value: episode_title.to_owned(),
@@ -491,7 +569,8 @@ fn add_track_name_edit(
         | TextEdit::FromTrackChannels
         | TextEdit::FromTrackLanguage
         | TextEdit::FromTrackCodecChannels
-        | TextEdit::FromSeasonEpisodeTitle | TextEdit::FromEpisodeTitle => {}
+        | TextEdit::FromSeasonEpisodeTitle
+        | TextEdit::FromEpisodeTitle => {}
         TextEdit::Set(value) if current != Some(value.as_str()) => {
             if value.is_empty() {
                 mutations.push(PropertyMutation::DeleteTrackName { selector });
@@ -517,7 +596,9 @@ fn valid_language(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use mkvo_domain::{ContainerMetadata, EpisodeIdentity, FileFingerprint, MediaStatus, MediaTrack};
+    use mkvo_domain::{
+        ContainerMetadata, EpisodeIdentity, FileFingerprint, MediaStatus, MediaTrack,
+    };
 
     use super::*;
 
@@ -580,6 +661,7 @@ mod tests {
                 default: Some(true),
                 forced: None,
             }],
+            all_track_edits: Vec::new(),
             authorized_roots: Vec::new(),
             settings_fingerprint: "settings".to_owned(),
             tool_fingerprints: BTreeMap::new(),
@@ -589,6 +671,50 @@ mod tests {
         let plan = PropertyEditPlanner.build_plan(request).unwrap();
         assert_eq!(plan.payload.items[0].mutations.len(), 3);
         assert!(plan.payload.items[0].can_apply());
+    }
+
+    #[test]
+    fn all_track_edits_keep_other_properties_and_skip_mp4_inputs() {
+        let first = media();
+        let mut second = media();
+        second.path = PathBuf::from("second.MKV");
+        second
+            .tracks
+            .push(track(2, TrackKind::Audio, Some("Commentary")));
+        let mut third = media();
+        third.path = PathBuf::from("third.mp4");
+        let plan = PropertyEditPlanner
+            .build_plan(PropertyEditPlanRequest {
+                files: vec![first, second, third],
+                container_title: TextEdit::Keep,
+                video_track_name: TextEdit::Keep,
+                track_edits: Vec::new(),
+                all_track_edits: vec![AllTrackEditIntent {
+                    kind: TrackKind::Audio,
+                    clear_name: false,
+                    language: Some("jpn".to_owned()),
+                }],
+                authorized_roots: Vec::new(),
+                source_access: BTreeMap::new(),
+                settings_fingerprint: "settings".to_owned(),
+                tool_fingerprints: BTreeMap::new(),
+                expires_in_seconds: 60,
+                idempotency_key: IdempotencyKey::generate(),
+            })
+            .unwrap();
+        for (index, item) in plan.payload.items.iter().take(2).enumerate() {
+            assert!(item.can_apply());
+            assert_eq!(item.mutations.len(), index + 1);
+            assert!(item.mutations.iter().all(|mutation| matches!(
+                mutation, PropertyMutation::SetTrackLanguage { language, .. } if language == "jpn"
+            )));
+        }
+        let unsupported = &plan.payload.items[2];
+        assert!(unsupported.mutations.is_empty());
+        assert_eq!(
+            unsupported.conflicts[0].kind,
+            PlanConflictKind::UnsupportedInput
+        );
     }
 
     #[test]
@@ -606,57 +732,92 @@ mod tests {
 
     #[test]
     fn channel_names_resolve_per_file_and_keep_unknown_channel_names() {
-        let files = [Some(6), Some(8), Some(2), None].into_iter().map(|channels| {
-            let mut file = media();
-            file.tracks[1].channels = channels;
-            file
-        }).collect();
-        let plan = PropertyEditPlanner.build_plan(PropertyEditPlanRequest {
-            files,
-            source_access: BTreeMap::new(),
-            container_title: TextEdit::Keep,
-            video_track_name: TextEdit::Keep,
-            track_edits: vec![TrackEditIntent {
-                kind: TrackKind::Audio,
-                ordinal: 1,
-                name: TextEdit::FromTrackChannels,
-                language: None,
-                default: None,
-                forced: None,
-            }],
-            authorized_roots: Vec::new(),
-            settings_fingerprint: "settings".to_owned(),
-            tool_fingerprints: BTreeMap::new(),
-            expires_in_seconds: 60,
-            idempotency_key: IdempotencyKey::generate(),
-        }).unwrap();
-        let names: Vec<_> = plan.payload.items.iter().map(|item| {
-            item.mutations.iter().find_map(|mutation| match mutation {
-                PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
-                _ => None,
+        let files = [Some(6), Some(8), Some(2), None]
+            .into_iter()
+            .map(|channels| {
+                let mut file = media();
+                file.tracks[1].channels = channels;
+                file
             })
-        }).collect();
-        assert_eq!(names, [Some("5.1 Surround"), Some("7.1 Surround"), Some("2.0 Stereo"), None]);
+            .collect();
+        let plan = PropertyEditPlanner
+            .build_plan(PropertyEditPlanRequest {
+                files,
+                source_access: BTreeMap::new(),
+                container_title: TextEdit::Keep,
+                video_track_name: TextEdit::Keep,
+                track_edits: vec![TrackEditIntent {
+                    kind: TrackKind::Audio,
+                    ordinal: 1,
+                    name: TextEdit::FromTrackChannels,
+                    language: None,
+                    default: None,
+                    forced: None,
+                }],
+                all_track_edits: Vec::new(),
+                authorized_roots: Vec::new(),
+                settings_fingerprint: "settings".to_owned(),
+                tool_fingerprints: BTreeMap::new(),
+                expires_in_seconds: 60,
+                idempotency_key: IdempotencyKey::generate(),
+            })
+            .unwrap();
+        let names: Vec<_> = plan
+            .payload
+            .items
+            .iter()
+            .map(|item| {
+                item.mutations.iter().find_map(|mutation| match mutation {
+                    PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Some("5.1 Surround"),
+                Some("7.1 Surround"),
+                Some("2.0 Stereo"),
+                None
+            ]
+        );
     }
 
     #[test]
     fn auto_language_names_follow_language_codes() {
-        for (language, expected) in [(Some("en"), "English"), (Some("eng"), "English"),
-            (Some("jp"), "Japanese"), (Some("ja"), "Japanese"), (Some("jpn"), "Japanese"),
-            (None, "Undetermined")] {
+        for (language, expected) in [
+            (Some("en"), "English"),
+            (Some("eng"), "English"),
+            (Some("jp"), "Japanese"),
+            (Some("ja"), "Japanese"),
+            (Some("jpn"), "Japanese"),
+            (None, "Undetermined"),
+        ] {
             let mut file = media();
             file.tracks[1].language = language.map(str::to_owned);
-            let plan = PropertyEditPlanner.build_plan(PropertyEditPlanRequest {
-                source_access: BTreeMap::new(), files: vec![file],
-                container_title: TextEdit::Keep, video_track_name: TextEdit::Keep,
-                track_edits: vec![TrackEditIntent {
-                    kind: TrackKind::Audio, ordinal: 1, name: TextEdit::FromTrackLanguage,
-                    language: None, default: None, forced: None,
-                }],
-                authorized_roots: Vec::new(), settings_fingerprint: "settings".to_owned(),
-                tool_fingerprints: BTreeMap::new(), expires_in_seconds: 60,
-                idempotency_key: IdempotencyKey::generate(),
-            }).unwrap();
+            let plan = PropertyEditPlanner
+                .build_plan(PropertyEditPlanRequest {
+                    source_access: BTreeMap::new(),
+                    files: vec![file],
+                    container_title: TextEdit::Keep,
+                    video_track_name: TextEdit::Keep,
+                    track_edits: vec![TrackEditIntent {
+                        kind: TrackKind::Audio,
+                        ordinal: 1,
+                        name: TextEdit::FromTrackLanguage,
+                        language: None,
+                        default: None,
+                        forced: None,
+                    }],
+                    all_track_edits: Vec::new(),
+                    authorized_roots: Vec::new(),
+                    settings_fingerprint: "settings".to_owned(),
+                    tool_fingerprints: BTreeMap::new(),
+                    expires_in_seconds: 60,
+                    idempotency_key: IdempotencyKey::generate(),
+                })
+                .unwrap();
             assert!(plan.payload.items[0].mutations.iter().any(|mutation| {
                 matches!(mutation, PropertyMutation::SetTrackName { value, .. } if value == expected)
             }));
@@ -669,10 +830,7 @@ mod tests {
         audio.codec = "aac".to_owned();
         audio.channels = Some(6);
 
-        assert_eq!(
-            metadata_track_name(&audio, Some("eng")),
-            "AAC English 5.1"
-        );
+        assert_eq!(metadata_track_name(&audio, Some("eng")), "AAC English 5.1");
     }
 
     #[test]
@@ -705,6 +863,7 @@ mod tests {
             container_title: TextEdit::FromEpisodeTitle,
             video_track_name: TextEdit::FromEpisodeTitle,
             track_edits: Vec::new(),
+            all_track_edits: Vec::new(),
             authorized_roots: Vec::new(),
             settings_fingerprint: "settings".to_owned(),
             tool_fingerprints: BTreeMap::new(),
@@ -713,15 +872,29 @@ mod tests {
         };
 
         let plan = PropertyEditPlanner.build_plan(request).unwrap();
-        let values = plan.payload.items.iter().map(|item| {
-            item.mutations.iter().filter_map(|mutation| match mutation {
-                PropertyMutation::SetContainerTitle { value }
-                | PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
-                _ => None,
-            }).collect::<Vec<_>>()
-        }).collect::<Vec<_>>();
+        let values = plan
+            .payload
+            .items
+            .iter()
+            .map(|item| {
+                item.mutations
+                    .iter()
+                    .filter_map(|mutation| match mutation {
+                        PropertyMutation::SetContainerTitle { value }
+                        | PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
 
-        assert_eq!(values, [["Winter Is Coming", "Winter Is Coming"], ["The Kingsroad", "The Kingsroad"]]);
+        assert_eq!(
+            values,
+            [
+                ["Winter Is Coming", "Winter Is Coming"],
+                ["The Kingsroad", "The Kingsroad"]
+            ]
+        );
     }
 
     #[test]
@@ -745,6 +918,7 @@ mod tests {
             container_title: TextEdit::FromEpisodeTitle,
             video_track_name: TextEdit::FromSeasonEpisodeTitle,
             track_edits: Vec::new(),
+            all_track_edits: Vec::new(),
             authorized_roots: Vec::new(),
             settings_fingerprint: "settings".to_owned(),
             tool_fingerprints: BTreeMap::new(),
@@ -753,15 +927,29 @@ mod tests {
         };
 
         let plan = PropertyEditPlanner.build_plan(request).unwrap();
-        let values = plan.payload.items.iter().map(|item| {
-            item.mutations.iter().filter_map(|mutation| match mutation {
-                PropertyMutation::SetContainerTitle { value }
-                | PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
-                _ => None,
-            }).collect::<Vec<_>>()
-        }).collect::<Vec<_>>();
+        let values = plan
+            .payload
+            .items
+            .iter()
+            .map(|item| {
+                item.mutations
+                    .iter()
+                    .filter_map(|mutation| match mutation {
+                        PropertyMutation::SetContainerTitle { value }
+                        | PropertyMutation::SetTrackName { value, .. } => Some(value.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
 
-        assert_eq!(values, [["Winter Is Coming", "S01E01 - Winter Is Coming"], ["The Kingsroad", "S01E02 - The Kingsroad"]]);
+        assert_eq!(
+            values,
+            [
+                ["Winter Is Coming", "S01E01 - Winter Is Coming"],
+                ["The Kingsroad", "S01E02 - The Kingsroad"]
+            ]
+        );
     }
 
     #[test]

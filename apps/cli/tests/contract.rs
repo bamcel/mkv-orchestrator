@@ -34,6 +34,9 @@ fn usage_errors_exit_one_not_two() {
     assert_eq!(run(&[]).0, 1, "no arguments");
     assert_eq!(run(&["definitely-not-a-command"]).0, 1, "unknown command");
     assert_eq!(run(&["scan"]).0, 1, "missing the folder");
+    let (code, _, error) = run(&["rename", "FOLDER", "--pick", "0"]);
+    assert_eq!(code, 1);
+    assert!(error.contains("--pick"), "{error}");
 }
 
 #[test]
@@ -121,4 +124,17 @@ fn an_empty_folder_scans_clean() {
 
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("Scanned 0 file(s)."), "{stdout}");
+
+    for (verb, rows) in [("cleanup", "actions"), ("rename", "items")] {
+        let (code, stdout, stderr) = run(&[
+            "--config",
+            config.to_str().expect("config path"),
+            verb,
+            media.to_str().expect("media path"),
+            "--json",
+        ]);
+        assert_eq!(code, 2, "{stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("JSON preview");
+        assert_eq!(json[rows], serde_json::json!([]));
+    }
 }

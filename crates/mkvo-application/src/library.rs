@@ -418,27 +418,6 @@ pub fn parse_episode_number(file_name: &str) -> Option<u32> {
     }
     let lower = file_name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    for index in 0..bytes.len() {
-        if bytes[index] != b's' {
-            continue;
-        }
-        let mut cursor = index + 1;
-        let season_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() && cursor - season_start < 2 {
-            cursor += 1;
-        }
-        if cursor == season_start || cursor >= bytes.len() || bytes[cursor] != b'e' {
-            continue;
-        }
-        cursor += 1;
-        let episode_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() && cursor - episode_start < 3 {
-            cursor += 1;
-        }
-        if cursor > episode_start {
-            return lower[episode_start..cursor].parse().ok();
-        }
-    }
     for marker in ["episode", "ep", "e"] {
         let mut offset = 0;
         while let Some(found) = lower[offset..].find(marker) {
@@ -499,7 +478,7 @@ pub fn parse_season_episode(file_name: &str) -> Option<(u32, u32)> {
         }
         let mut cursor = index + 1;
         let season_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() && cursor - season_start < 2 {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
             cursor += 1;
         }
         if cursor == season_start || cursor >= bytes.len() || bytes[cursor] != b'e' {
@@ -508,7 +487,7 @@ pub fn parse_season_episode(file_name: &str) -> Option<(u32, u32)> {
         let season = lower[season_start..cursor].parse().ok()?;
         cursor += 1;
         let episode_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() && cursor - episode_start < 3 {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
             cursor += 1;
         }
         if cursor > episode_start {

@@ -1,6 +1,6 @@
 import { MobileOptions } from "../components/MobileOptions";
 import { FileName } from "../components/FileName";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, ExternalLink, RefreshCw, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
@@ -26,7 +26,9 @@ import {
 import { OutputModal } from "../components/OutputModal";
 import { PreviewSummaryModal } from "../components/PreviewSummaryModal";
 import { SectionHeader } from "../components/SectionHeader";
+import { ApiError } from "../backend/error";
 import { useMediaLibrary } from "../state/MediaLibraryContext";
+import { mediaPathKey as normalizeRenamePath } from "../lib/mediaPaths";
 
 const renamePreviewCompactStorageKey = "mkvo.web.renamePreviewCompactView";
 const renameStateStorageKey = "mkvo.web.renameState";
@@ -44,6 +46,7 @@ type StoredRenameState = {
   scopeKeys?: string[];
   previewRows?: RenamePreviewRow[];
   previewSummary?: string;
+  preparedPlan?: PreparedRenamePlan;
   statusText?: string;
   searchResults?: RenameSearchResult[];
   scopeRows?: RenameScopeRow[];
@@ -61,6 +64,20 @@ type BatchMoviePlan = {
   sourcePath: string;
   preview: RenamePreviewResponse;
 };
+
+type RenamePreviewInput = Parameters<typeof buildRenamePreview>[0];
+type RenameApplyInput = Parameters<typeof applyRenamePreview>[0];
+type PreparedRenamePlan = Pick<RenamePreviewResponse, "planId" | "planFingerprint" | "idempotencyKey"> & { key: string; needsRefresh?: boolean };
+type PreviewAttempt = { key: string; revision: number; input: RenamePreviewInput };
+type PendingRenameApply = { key: string; request: RenameApplyInput; warnings: string[] };
+
+function lookupKeyFor(result: RenameSearchResult, provider: string, language: string) {
+  return JSON.stringify([result.id, result.format, result.name, result.year, result.provider, provider, language]);
+}
+
+function renamePreviewRows(response: RenamePreviewResponse) {
+  return response.items.map((row) => ({ ...row, selected: row.canApply }));
+}
 
 function loadRenameState(): StoredRenameState {
   try {
@@ -106,14 +123,14 @@ export function RenamePage() {
   );
   const [previewRows, setPreviewRows] = useState<RenamePreviewRow[]>(storedRenameState.previewRows ?? []);
   const [previewSummary, setPreviewSummary] = useState(storedRenameState.previewSummary || "");
+  const [preparedPlan, setPreparedPlan] = useState(storedRenameState.preparedPlan ?? null);
   const [statusText, setStatusText] = useState(storedRenameState.statusText || "Scan files on Dashboard, then search metadata.");
   const [searchResults, setSearchResults] = useState<RenameSearchResult[]>(storedRenameState.searchResults ?? []);
   const [scopeRows, setScopeRows] = useState<RenameScopeRow[]>(storedRenameState.scopeRows ?? []);
   const [settingsDefaultsApplied, setSettingsDefaultsApplied] = useState(false);
   const [isUndoOpen, setIsUndoOpen] = useState(false);
-  const [isApplyConfirmOpen, setIsApplyConfirmOpen] = useState(false);
+  const [pendingApply, setPendingApply] = useState<PendingRenameApply | null>(null);
   const [isSummaryExpanded, setIsSummaryExpanded] = useState(false);
-  const [applyWarnings, setApplyWarnings] = useState<string[]>([]);
   const [selectedUndoBatchId, setSelectedUndoBatchId] = useState("");
   const [pendingProceedBatchId, setPendingProceedBatchId] = useState("");
   const [undoSummaryLines, setUndoSummaryLines] = useState<string[]>([]);
@@ -189,6 +206,7 @@ export function RenamePage() {
         scopeKeys,
         previewRows,
         previewSummary,
+        preparedPlan,
         statusText,
         searchResults,
         scopeRows
@@ -196,7 +214,7 @@ export function RenamePage() {
     } catch {
       // Session restore is optional; the page still works without storage access.
     }
-  }, [provider, language, searchTitle, autoFilledTitle, template, customSeriesTitle, selectedIndex, scopeKeys, previewRows, previewSummary, statusText, searchResults, scopeRows]);
+  }, [provider, language, searchTitle, autoFilledTitle, template, customSeriesTitle, selectedIndex, scopeKeys, previewRows, previewSummary, preparedPlan, statusText, searchResults, scopeRows]);
 
   useEffect(() => {
     if (!currentScan.data) return;
@@ -263,65 +281,86 @@ export function RenamePage() {
     }
   }, [renameMode, files, previewRows, searchResults.length]);
 
+  const results = searchResults;
+  const selectedResult = results[Number(selectedIndex)] ?? null;
+  const lookupKey = renameMode === "single" && selectedResult ? lookupKeyFor(selectedResult, provider, language) : "";
+  const [loadedScopeKey, setLoadedScopeKey] = useState(() => (scopeRows.length > 0 ? lookupKey : ""));
+  const [autoPreviewKey, setAutoPreviewKey] = useState("");
+  const previewKey = useMemo(() => lookupKey && JSON.stringify([
+    lookupKey, scopeKeys, template, customSeriesTitle, selectedFiles.map((file) => file.path)
+  ]), [lookupKey, scopeKeys, template, customSeriesTitle, selectedFiles]);
+  const needsFreshPreview = preparedPlan?.key === previewKey && preparedPlan.needsRefresh;
+  const latestLookup = useRef({ provider, language, renameMode, previewKey });
+  const previewRevision = useRef(0);
+  useLayoutEffect(() => {
+    if (latestLookup.current.previewKey !== previewKey) {
+      ++previewRevision.current;
+      setPendingApply(null);
+    }
+    latestLookup.current = { provider, language, renameMode, previewKey };
+  }, [provider, language, renameMode, previewKey]);
+
   const search = useMutation({
     mutationFn: searchRenameMetadata,
-    onSuccess: (response) => {
+    onSuccess: (response, request) => {
+      const active = latestLookup.current;
+      if (active.renameMode !== "single" || active.provider !== request.provider || active.language !== request.language) return;
+      ++previewRevision.current;
       setSearchResults(response.results);
       setScopeRows([]);
+      setLoadedScopeKey("");
       setSelectedIndex("0");
       setCustomSeriesTitle(response.results[0]?.name ?? searchTitle);
       setScopeKeys([]);
       setPreviewRows([]);
       setPreviewSummary("");
-      setStatusText(response.results.length > 0 ? `${provider} results: ${response.results.length}` : `No ${provider} results found.`);
+      setPreparedPlan(null);
+      setStatusText(response.results.length > 0 ? `${request.provider} results: ${response.results.length}` : `No ${request.provider} results found.`);
     },
     onError: (error) => setStatusText(error instanceof Error ? error.message : "Search failed.")
   });
 
-  const results = searchResults;
-  const selectedResult = results[Number(selectedIndex)] ?? null;
   // A film has no seasons or episodes to choose between, so the scope list is
   // disabled rather than left looking like a choice that was simply not made.
   const selectedIsMovie = selectedResult?.format.toLowerCase() === "movie";
 
   const preview = useMutation({
-    mutationFn: buildRenamePreview,
-    onSuccess: (response) => {
-      setPreviewRows(response.items.map((item) => ({ ...item, selected: item.canApply })));
+    mutationFn: ({ input }: PreviewAttempt) => buildRenamePreview(input),
+    onSuccess: (response, attempt) => {
+      if (!isCurrentPreview(attempt)) return;
+      setPreviewRows(renamePreviewRows(response));
       setPreviewSummary(response.summary);
+      setPreparedPlan({ key: attempt.key, planId: response.planId, planFingerprint: response.planFingerprint, idempotencyKey: response.idempotencyKey });
       setStatusText(response.status);
     },
-    onError: (error) => setStatusText(error instanceof Error ? error.message : "Preview failed.")
-  });
-
-  const scopes = useMutation({
-    mutationFn: loadRenameScopes,
-    onSuccess: (response, variables) => {
-      setScopeRows(response.scopes);
-      const selected = response.scopes.filter((scope) => scope.isSelected).map((scope) => scope.key);
-      const selectedScopeKeys = selected.length > 0 ? selected : response.scopes.slice(0, 1).map((scope) => scope.key);
-      setScopeKeys(selectedScopeKeys);
-
-      if (selectedFiles.length > 0) {
-        preview.mutate({
-          files: selectedFiles,
-          selectedResult: variables.selectedResult,
-          provider: variables.provider,
-          language: variables.language,
-          scopeKeys: selectedScopeKeys,
-          template,
-          customSeriesTitle
-        });
-      }
+    onError: (error, attempt) => {
+      if (isCurrentPreview(attempt)) setStatusText(error instanceof Error ? error.message : "Preview failed.");
     }
+  });
+  const isPreviewingCurrent = preview.isPending && preview.variables?.key === previewKey;
+
+  const scopes = useQuery({
+    queryKey: ["rename-scopes", lookupKey],
+    queryFn: () => loadRenameScopes({ selectedResult: selectedResult!, provider, language }),
+    enabled: !!lookupKey && loadedScopeKey !== lookupKey
   });
 
   useEffect(() => {
-    if (!selectedResult) return;
-    if (scopeRows.length > 0) return;
-    scopes.mutate({ selectedResult, provider, language });
+    if (!scopes.data || loadedScopeKey === lookupKey) return;
+    const nextScopes = scopes.data.scopes;
+    const selected = nextScopes.filter((scope) => scope.isSelected).map((scope) => scope.key);
+    setScopeRows(nextScopes);
+    setScopeKeys(selected.length ? selected : nextScopes.slice(0, 1).map((scope) => scope.key));
+    setLoadedScopeKey(lookupKey);
+    setAutoPreviewKey(lookupKey);
+  }, [lookupKey, loadedScopeKey, scopes.data]);
+
+  useEffect(() => {
+    if (!autoPreviewKey) return;
+    setAutoPreviewKey("");
+    if (autoPreviewKey === lookupKey && selectedFiles.length) runPreview();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedResult?.id, selectedResult?.format, provider, language, scopeRows.length]);
+  }, [autoPreviewKey, lookupKey]);
 
   const apply = useMutation({
     mutationFn: applyRenamePreview,
@@ -329,9 +368,9 @@ export function RenamePage() {
       const total = request.items.filter((row) => row.selected && row.canApply).length;
       setStatusText(`0 of ${total} complete`);
     },
-    onSuccess: async (response) => {
+    onSuccess: async (response, request) => {
       const renames = response.items.flatMap((result, index) => {
-        const original = previewRows[index];
+        const original = request.items[index];
         return result.status === "Renamed" && original
           ? [{ oldPath: original.sourcePath, newPath: result.sourcePath, newFileName: result.currentFileName }]
           : [];
@@ -339,11 +378,19 @@ export function RenamePage() {
 
       updateFilesAfterRename(renames);
       await refreshAfterRename();
+      setPreparedPlan(null);
       setPreviewRows(response.items);
       setPreviewSummary(response.summary);
       setStatusText(response.status);
     },
-    onError: (error) => setStatusText(error instanceof Error ? error.message : "Rename apply failed.")
+    onError: (error, request) => {
+      if (error instanceof ApiError && ["plan_expired", "plan_stale", "plan_tampered", "not_found"].includes(error.code)) {
+        setPreparedPlan((plan) => plan && plan.planId === request.planId ? { ...plan, needsRefresh: true } : plan);
+        setStatusText(`${error.message} Build a new preview and review the filenames before applying again.`);
+        return;
+      }
+      setStatusText(error instanceof Error ? error.message : "Rename apply failed.");
+    }
   });
 
   useEffect(() => {
@@ -605,20 +652,25 @@ export function RenamePage() {
   }
 
   function runPreview() {
-    if (!selectedResult) {
+    const attempt = createPreviewAttempt();
+    if (!attempt) {
       setStatusText("Select a database result first.");
       return;
     }
+    preview.mutate(attempt);
+  }
 
-    preview.mutate({
-      files: selectedFiles,
-      selectedResult,
-      provider,
-      language,
-      scopeKeys,
-      template,
-      customSeriesTitle
-    });
+  function createPreviewAttempt(): PreviewAttempt | null {
+    if (!selectedResult || !previewKey) return null;
+    return {
+      key: previewKey,
+      revision: ++previewRevision.current,
+      input: { files: selectedFiles, selectedResult, provider, language, scopeKeys, template, customSeriesTitle }
+    };
+  }
+
+  function isCurrentPreview(attempt: PreviewAttempt) {
+    return attempt.key === latestLookup.current.previewKey && attempt.revision === previewRevision.current;
   }
 
   function toggleScope(key: string) {
@@ -637,28 +689,44 @@ export function RenamePage() {
   }
 
   async function runApply() {
-    if (!selectedResult || selectedFiles.length === 0) return;
+    if (!previewKey || needsFreshPreview || selectedFiles.length === 0) return;
     try {
-      const plan = await preview.mutateAsync({ files: selectedFiles, selectedResult, provider, language, scopeKeys, template, customSeriesTitle });
-      const rows = plan.items.map((row) => ({ ...row, selected: row.canApply && (preview.data ? previewRows.find((item) => item.sourcePath === row.sourcePath)?.selected ?? true : true) }));
-      setPreviewRows(rows);
+      let plan = preparedPlan?.key === previewKey ? preparedPlan : null;
+      let rows = previewRows;
+      if (!plan) {
+        const attempt = createPreviewAttempt();
+        if (!attempt) return;
+        const response = await preview.mutateAsync(attempt);
+        if (!isCurrentPreview(attempt)) return;
+        plan = { key: attempt.key, planId: response.planId, planFingerprint: response.planFingerprint, idempotencyKey: response.idempotencyKey };
+        const previousSelection = new Map<string, boolean>(preparedPlan ? previewRows.map((row) => [row.sourcePath, row.selected]) : []);
+        rows = renamePreviewRows(response).map((row) => ({ ...row, selected: row.canApply && (previousSelection.get(row.sourcePath) ?? true) }));
+        setPreviewRows(rows);
+      }
       if (!rows.some((row) => row.selected && row.canApply)) { setStatusText("No applicable renames are selected."); return; }
+      const request = {
+        items: rows,
+        provider,
+        template,
+        planId: plan.planId ?? undefined,
+        planFingerprint: plan.planFingerprint ?? undefined,
+        idempotencyKey: plan.idempotencyKey ?? undefined
+      };
       const warnings = buildRenameApplyWarnings(rows);
-      if (warnings.length) { setApplyWarnings(warnings); setIsApplyConfirmOpen(true); return; }
-      await apply.mutateAsync({ items: rows, provider, template, planId: plan.planId ?? undefined, planFingerprint: plan.planFingerprint ?? undefined, idempotencyKey: plan.idempotencyKey ?? crypto.randomUUID() });
+      if (warnings.length) { setPendingApply({ key: previewKey, request, warnings }); return; }
+      apply.mutate(request);
     } catch { /* Mutation handlers display the error. */ }
   }
 
   function executeApply() {
-    setIsApplyConfirmOpen(false);
-    apply.mutate({
-      items: previewRows,
-      provider,
-      template,
-      planId: preview.data?.planId ?? undefined,
-      planFingerprint: preview.data?.planFingerprint ?? undefined,
-      idempotencyKey: preview.data?.idempotencyKey ?? crypto.randomUUID()
-    });
+    setPendingApply(null);
+    if (pendingApply?.key === latestLookup.current.previewKey) apply.mutate(pendingApply.request);
+  }
+
+  function changeRenameMode(nextMode: typeof renameMode) {
+    if (nextMode === renameMode) return;
+    setRenameMode(nextMode);
+    setPreparedPlan(null);
   }
 
   function toggleRow(row: RenamePreviewRow) {
@@ -761,14 +829,14 @@ export function RenamePage() {
           <div className="mt-3 flex gap-5 text-sm">
             <button
               type="button"
-              onClick={() => setRenameMode("single")}
+              onClick={() => changeRenameMode("single")}
               className={["pb-1 font-semibold", renameMode === "single" ? "border-b border-accent text-text" : "text-muted hover:text-text"].join(" ")}
             >
               Series / Movie
             </button>
             <button
               type="button"
-              onClick={() => setRenameMode("batch-movies")}
+              onClick={() => changeRenameMode("batch-movies")}
               className={["pb-1 font-semibold", renameMode === "batch-movies" ? "border-b border-accent text-text" : "text-muted hover:text-text"].join(" ")}
             >
               Batch Movies
@@ -804,10 +872,12 @@ export function RenamePage() {
                   setProvider(event.target.value);
                   setSearchResults([]);
                   setScopeRows([]);
+                  setLoadedScopeKey("");
                   setSelectedIndex("0");
                   setScopeKeys([]);
                   setPreviewRows([]);
                   setPreviewSummary("");
+                  setPreparedPlan(null);
                 }}
                 className="h-9 w-full rounded-md border border-border bg-input px-3 text-sm text-text outline-none focus:border-accent"
               >
@@ -823,9 +893,11 @@ export function RenamePage() {
                 onChange={(event) => {
                   setLanguage(event.target.value);
                   setScopeRows([]);
+                  setLoadedScopeKey("");
                   setScopeKeys([]);
                   setPreviewRows([]);
                   setPreviewSummary("");
+                  setPreparedPlan(null);
                 }}
                 className="h-9 w-full rounded-md border border-border bg-input px-3 text-sm text-text outline-none focus:border-accent"
               >
@@ -842,15 +914,18 @@ export function RenamePage() {
 
           <label className="mt-3 block text-sm font-semibold">Series/Movie</label>
           <select
+            aria-label="Series/Movie"
             value={selectedIndex}
             onChange={(event) => {
               const nextIndex = event.target.value;
               setSelectedIndex(nextIndex);
               setCustomSeriesTitle(results[Number(nextIndex)]?.name ?? searchTitle);
               setScopeRows([]);
+              setLoadedScopeKey("");
               setScopeKeys([]);
               setPreviewRows([]);
               setPreviewSummary("");
+              setPreparedPlan(null);
             }}
             disabled={results.length === 0}
             className="mt-1.5 h-9 w-full rounded-md border border-border bg-input px-3 text-sm text-text outline-none focus:border-accent disabled:text-disabled"
@@ -987,8 +1062,8 @@ export function RenamePage() {
           </div>
           </MobileOptions>
       <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-border pt-3" aria-label="Operation actions">
-        <button type="button" onClick={() => { setIsSummaryExpanded(true); if (renameMode === "batch-movies") void previewBatchMovies(); else runPreview(); }} disabled={preview.isPending || apply.isPending || batchBusy || batchApplying || (renameMode === "batch-movies" ? batchMatches.every((item) => !item.results[item.selectedIndex]) : !selectedResult || selectedFiles.length === 0)} className="h-9 min-w-0 flex-1 whitespace-nowrap rounded-md border border-border bg-button px-1.5 text-xs font-semibold disabled:text-disabled">Preview Summary</button>
-        <button type="button" onClick={() => { if (renameMode === "batch-movies") void applyBatchMovies(); else void runApply(); }} disabled={preview.isPending || apply.isPending || batchBusy || batchApplying || (renameMode === "batch-movies" ? batchMatches.every((item) => !item.results[item.selectedIndex]) : !selectedResult || selectedFiles.length === 0)} className="h-9 min-w-0 flex-1 whitespace-nowrap rounded-md bg-accent px-1.5 text-xs font-semibold disabled:bg-button disabled:text-disabled">Apply Changes</button>
+        <button type="button" onClick={() => { setIsSummaryExpanded(true); if (renameMode === "batch-movies") void previewBatchMovies(); else runPreview(); }} disabled={isPreviewingCurrent || apply.isPending || batchBusy || batchApplying || (renameMode === "batch-movies" ? batchMatches.every((item) => !item.results[item.selectedIndex]) : !selectedResult || selectedFiles.length === 0)} className="h-9 min-w-0 flex-1 whitespace-nowrap rounded-md border border-border bg-button px-1.5 text-xs font-semibold disabled:text-disabled">Preview Summary</button>
+        <button type="button" onClick={() => { if (renameMode === "batch-movies") void applyBatchMovies(); else void runApply(); }} disabled={isPreviewingCurrent || apply.isPending || batchBusy || batchApplying || (renameMode === "batch-movies" ? batchMatches.every((item) => !item.results[item.selectedIndex]) : !selectedResult || selectedFiles.length === 0 || needsFreshPreview)} className="h-9 min-w-0 flex-1 whitespace-nowrap rounded-md bg-accent px-1.5 text-xs font-semibold disabled:bg-button disabled:text-disabled">Apply Changes</button>
         <span className="w-full text-xs text-muted">{selectedFiles.length} files selected</span>
         <span role="status" className="w-full min-w-0 break-words text-xs text-muted [overflow-wrap:anywhere]">{statusText}</span>
       </div>
@@ -1138,13 +1213,13 @@ export function RenamePage() {
           onClose={() => setIsUndoOpen(false)}
         />
       ) : null}
-      {isApplyConfirmOpen ? (
+      {pendingApply?.key === previewKey ? (
         <RenameApplyConfirmModal
-          warnings={applyWarnings}
-          selectedCount={selectedCount}
+          warnings={pendingApply.warnings}
+          selectedCount={pendingApply.request.items.filter((row) => row.selected && row.canApply).length}
           isApplying={apply.isPending}
           onConfirm={executeApply}
-          onClose={() => setIsApplyConfirmOpen(false)}
+          onClose={() => setPendingApply(null)}
         />
       ) : null}
       {isSummaryExpanded ? (
@@ -1230,7 +1305,7 @@ function RenameApplyConfirmModal({ warnings, selectedCount, isApplying, onConfir
           </button>
         </div>
         <div className="p-5">
-          <h2 className="text-lg font-semibold">Review skipped or conflicting rows</h2>
+          <h2 className="text-lg font-semibold">Review selected renames</h2>
           <p className="mt-2 text-sm leading-5 text-muted">
             {selectedCount} row(s) are selected. Some rows may be skipped or need review before applying the rename batch.
           </p>
@@ -1507,6 +1582,10 @@ function buildRenameApplyWarnings(rows: RenamePreviewRow[]) {
       warnings.push(`${label}: destination matches the current filename`);
     }
 
+    if (row.detected.startsWith("Database order")) {
+      warnings.push(`${label} → ${row.newFileName} (${row.detected})`);
+    }
+
     if (targetKey && (targetCounts.get(targetKey) ?? 0) > 1) {
       warnings.push(`${label}: duplicate destination in selected rows (${row.newFileName})`);
     }
@@ -1566,10 +1645,6 @@ function makeUnavailableRenameRow(file: MediaFileRow, status: string): RenamePre
     status,
     canApply: false
   };
-}
-
-function normalizeRenamePath(path: string) {
-  return path.replace(/\\/g, "/").toLowerCase();
 }
 
 export function countCompletedRenameRows(rows: RenamePreviewRow[], files: MediaFileRow[]) {

@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp } from "lucide-react";
 
 import { buildMuxPreview, getCurrentScanFiles, startMuxApply, type MuxPreviewRequest, type MuxPreviewResponse } from "../api";
+import { mediaPathKey as normalizePath } from "../lib/mediaPaths";
 import { FileName } from "../components/FileName";
 import { MobileOptions } from "../components/MobileOptions";
 import { PanelDivider } from "../components/PanelDivider";
@@ -52,7 +53,8 @@ export function ReorderTracksPage() {
 
   const template = useMemo(() => mkvFiles.find((file) => normalizePath(file.path) === normalizePath(templatePath)) ?? null, [mkvFiles, templatePath]);
   const selectedMkvPaths = useMemo(() => selectedPaths.filter((path) => mkvFiles.some((file) => normalizePath(file.path) === normalizePath(path))), [mkvFiles, selectedPaths]);
-  const displayedFiles = useMemo(() => sortFiles(mkvFiles, fileSort, templatePath), [mkvFiles, fileSort, templatePath]);
+  const selectedKeys = useMemo(() => new Set(selectedMkvPaths.map(normalizePath)), [selectedMkvPaths]);
+  const displayedFiles = useMemo(() => sortFiles(mkvFiles, fileSort, templatePath, selectedKeys), [mkvFiles, fileSort, templatePath, selectedKeys]);
 
   useEffect(() => {
     setOrder(template?.tracks.slice().sort((left, right) => left.trackNumber - right.trackNumber).map((track) => track.id) ?? []);
@@ -129,7 +131,7 @@ export function ReorderTracksPage() {
               <thead className="sticky top-0 bg-card text-xs text-text"><tr>{(["file", "reader", "codec", "audio", "subtitles", "status"] as FileSortKey[]).map((key) => <SortableColumnHeader key={key} active={fileSort.key === key} direction={fileSort.direction} label={{ file: "File", reader: "Reader", codec: "Codec", audio: "Audio", subtitles: "Subtitles", status: "Status" }[key]} onSort={() => setFileSort((current) => ({ key, direction: current.key === key && current.direction === "asc" ? "desc" : "asc" }))} />)}</tr></thead>
               <tbody>{displayedFiles.map((file) => {
                 const isTemplate = normalizePath(file.path) === normalizePath(templatePath);
-                const selected = selectedMkvPaths.some((path) => normalizePath(path) === normalizePath(file.path));
+                const selected = selectedKeys.has(normalizePath(file.path));
                 return <tr key={file.path} onClick={() => setSelectedDetailPath(file.path)} className={normalizePath(selectedDetailPath) === normalizePath(file.path) ? "cursor-pointer bg-selected" : "cursor-pointer bg-card hover:bg-selected"}>
                   <td className="border-b border-border px-3 py-2"><div className="flex min-w-0 items-center gap-3"><input aria-label={`Select ${file.fileName}`} type="checkbox" checked={selected} disabled={isTemplate} onClick={(event) => event.stopPropagation()} onChange={() => toggleSelectedPath(file.path)} /><FileName value={file.fileName} /></div></td>
                   <td className="border-b border-border px-3 py-2">{file.reader}</td><td className="border-b border-border px-3 py-2">{file.codec || "Unknown"}</td><td className="max-w-[14rem] truncate border-b border-border px-3 py-2" title={file.audioSummary}>{file.audioSummary || "None"}</td><td className="max-w-[14rem] truncate border-b border-border px-3 py-2" title={file.subtitleSummary}>{file.subtitleSummary || "None"}</td><td className={["border-b border-border px-3 py-2", isTemplate ? "text-template" : selected ? "text-success" : "text-muted"].join(" ")}>{isTemplate ? "Template" : selected ? "Selected" : "Not selected"}</td>
@@ -153,12 +155,24 @@ export function ReorderTracksPage() {
   );
 }
 
-function normalizePath(path: string) { return path.replace(/\\/g, "/").toLowerCase(); }
-function sortFiles(files: ReturnType<typeof useMediaLibrary>["files"], sort: { key: FileSortKey; direction: SortDirection }, templatePath: string) {
+function sortFiles(files: ReturnType<typeof useMediaLibrary>["files"], sort: { key: FileSortKey; direction: SortDirection }, templatePath: string, selectedKeys: Set<string>) {
   const multiplier = sort.direction === "asc" ? 1 : -1;
-  return files.map((file, index) => ({ file, index })).sort((left, right) => {
-    const value = (file: typeof left.file) => sort.key === "file" ? file.fileName : sort.key === "reader" ? file.reader : sort.key === "codec" ? file.codec : sort.key === "audio" ? file.audioSummary : sort.key === "subtitles" ? file.subtitleSummary : normalizePath(file.path) === normalizePath(templatePath) ? "Template" : "Selected";
-    const compared = (value(left.file) || "").localeCompare(value(right.file) || "", undefined, { numeric: true, sensitivity: "base" });
-    return compared === 0 ? left.index - right.index : compared * multiplier;
-  }).map(({ file }) => file);
+  const templateKey = normalizePath(templatePath);
+  const value = (file: (typeof files)[number]) => {
+    switch (sort.key) {
+      case "file": return file.fileName;
+      case "reader": return file.reader;
+      case "codec": return file.codec;
+      case "audio": return file.audioSummary;
+      case "subtitles": return file.subtitleSummary;
+      case "status": {
+        const key = normalizePath(file.path);
+        if (templateKey === key) return "Template";
+        return selectedKeys.has(key) ? "Selected" : "Not selected";
+      }
+    }
+  };
+  return files.map((file) => ({ file, sortValue: value(file) })).sort((left, right) => (
+    left.sortValue.localeCompare(right.sortValue, undefined, { numeric: true, sensitivity: "base" }) * multiplier
+  )).map(({ file }) => file);
 }

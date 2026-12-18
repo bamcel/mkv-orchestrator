@@ -8,34 +8,7 @@ pub(super) fn classify_recovery(
     journal: Option<&JournalRecord>,
 ) -> (RecoveryDisposition, String) {
     if let Some(journal) = journal {
-        return match journal.status {
-            JournalStatus::Completed => (
-                RecoveryDisposition::Completed,
-                format!(
-                    "the mutation journal completed at step {}; the stale job record was reconciled",
-                    journal.step
-                ),
-            ),
-            JournalStatus::RolledBack => (
-                RecoveryDisposition::CleanRetry,
-                format!(
-                    "the interrupted operation was rolled back at step {}; it is safe to build a new plan and retry",
-                    journal.step
-                ),
-            ),
-            JournalStatus::Prepared if journal.step == 0 => (
-                RecoveryDisposition::CleanRetry,
-                "the journal was prepared but no mutation step completed; build a new plan and retry"
-                    .to_owned(),
-            ),
-            JournalStatus::Prepared | JournalStatus::Running | JournalStatus::Failed => (
-                RecoveryDisposition::ManualReview,
-                format!(
-                    "the mutation journal stopped in {:?} at step {}; inspect its resources before retrying",
-                    journal.status, journal.step
-                ),
-            ),
-        };
+        return classify_journal(journal);
     }
 
     if matches!(
@@ -56,5 +29,33 @@ pub(super) fn classify_recovery(
             "a running mutating job has no durable journal; inspect source, staged, backup, and target paths before retrying"
                 .to_owned(),
         )
+    }
+}
+
+pub(super) fn classify_journal(journal: &JournalRecord) -> (RecoveryDisposition, String) {
+    match journal.status {
+        JournalStatus::Completed => (
+            RecoveryDisposition::Completed,
+            format!("the mutation journal completed at step {}", journal.step),
+        ),
+        JournalStatus::RolledBack => (
+            RecoveryDisposition::CleanRetry,
+            format!(
+                "the interrupted operation was rolled back at step {}; it is safe to build a new plan and retry",
+                journal.step
+            ),
+        ),
+        JournalStatus::Prepared if journal.step == 0 => (
+            RecoveryDisposition::CleanRetry,
+            "the journal was prepared before the operation started; build a new plan and retry"
+                .to_owned(),
+        ),
+        JournalStatus::Prepared | JournalStatus::Running | JournalStatus::Failed => (
+            RecoveryDisposition::ManualReview,
+            format!(
+                "the mutation journal stopped in {:?} at step {}; inspect its resources before retrying",
+                journal.status, journal.step
+            ),
+        ),
     }
 }

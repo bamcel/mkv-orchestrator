@@ -22,6 +22,10 @@ try {
         Write-Host 'Building the shared React UI...'
         npm.cmd --prefix web run build
         if ($LASTEXITCODE -ne 0) { throw 'React build failed.' }
+
+        Write-Host 'Testing the shared React UI...'
+        npm.cmd --prefix web test
+        if ($LASTEXITCODE -ne 0) { throw 'React tests failed.' }
     }
 
     Write-Host 'Checking Rust formatting...'

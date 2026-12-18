@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -171,21 +170,22 @@ impl JobSupervisor {
         };
         let (events, _) = broadcast::channel(256);
         let live = Arc::new(LiveJob {
+            id,
             correlation_id,
             snapshot: Mutex::new(snapshot.clone()),
             cancel: CancellationToken::new(),
             events,
-            sequence: AtomicU64::new(0),
+            sequence: Mutex::new(0),
             repository: Arc::clone(&self.repository),
             retained_lines: self.retained_lines,
         });
 
         self.repository.insert(&snapshot).await?;
-        self.live.write().await.insert(id, Arc::clone(&live));
         live.publish(JobEvent::Snapshot {
             snapshot: snapshot.clone(),
         })
         .await?;
+        self.live.write().await.insert(id, Arc::clone(&live));
 
         let supervisor = Arc::clone(self);
         tokio::spawn(async move {
@@ -209,7 +209,7 @@ impl JobSupervisor {
         F: FnOnce(JobContext) -> Fut + Send + 'static,
         Fut: Future<Output = ApplicationResult<JobCompletion>> + Send + 'static,
     {
-        let id = live.snapshot.lock().await.id;
+        let id = live.id;
         Arc::clone(&self)
             .run_to_completion(live, resources, task)
             .await;
@@ -232,6 +232,9 @@ impl JobSupervisor {
                 .await
                 .is_err()
         {
+            if live.cancel.is_cancelled() {
+                let _ = live.finish_canceled("Canceled before execution").await;
+            }
             return;
         }
 
@@ -255,6 +258,9 @@ impl JobSupervisor {
             return;
         }
         if live.transition(JobStatus::Running, None).await.is_err() {
+            if live.cancel.is_cancelled() {
+                let _ = live.finish_canceled("Canceled before execution").await;
+            }
             drop(lease);
             return;
         }
@@ -275,7 +281,9 @@ impl JobSupervisor {
                     .await;
             }
             Ok(completion) => {
-                let _ = live.finish_completed(completion).await;
+                if let Err(ApplicationError::Canceled) = live.finish_completed(completion).await {
+                    let _ = live.finish_canceled("Canceled during execution").await;
+                }
             }
             Err(ApplicationError::Canceled) => {
                 let _ = live.finish_canceled("Canceled").await;
@@ -302,19 +310,15 @@ impl JobSupervisor {
     }
 
     pub async fn cancel(&self, id: JobId) -> ApplicationResult<JobSnapshot> {
-        let live = self
-            .live
-            .read()
-            .await
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| ApplicationError::NotFound(format!("job {id}")))?;
-        let snapshot = live.snapshot.lock().await.clone();
-        if snapshot.status.is_terminal() {
-            return Ok(snapshot);
+        let live = self.live.read().await.get(&id).cloned();
+        if let Some(live) = live {
+            return live.request_cancel().await;
         }
-        live.cancel.cancel();
-        live.transition(JobStatus::Canceling, None).await
+        self.repository
+            .get(id)
+            .await?
+            .filter(|snapshot| snapshot.status.is_terminal())
+            .ok_or_else(|| ApplicationError::NotFound(format!("live job {id}")))
     }
 
     pub async fn subscribe(
@@ -331,76 +335,99 @@ impl JobSupervisor {
 }
 
 struct LiveJob {
+    id: JobId,
     /// Duplicated from the snapshot so a running task can correlate its log
     /// entries without taking the snapshot lock on every write.
     correlation_id: CorrelationId,
     snapshot: Mutex<JobSnapshot>,
     cancel: CancellationToken,
     events: broadcast::Sender<JobEventEnvelope>,
-    sequence: AtomicU64,
+    sequence: Mutex<u64>,
     repository: Arc<dyn JobRepository>,
     retained_lines: usize,
 }
 
 impl LiveJob {
+    async fn request_cancel(&self) -> ApplicationResult<JobSnapshot> {
+        let mut snapshot = self.snapshot.lock().await;
+        if snapshot.status.is_terminal() || snapshot.status == JobStatus::Canceling {
+            return Ok(snapshot.clone());
+        }
+        let mut next = snapshot.clone();
+        next.status = JobStatus::Canceling;
+        self.persist_snapshot(&mut snapshot, next).await?;
+        self.cancel.cancel();
+        self.publish(JobEvent::StatusChanged {
+            status: JobStatus::Canceling,
+        })
+        .await?;
+        Ok(snapshot.clone())
+    }
+
     async fn transition(
         &self,
         status: JobStatus,
         error: Option<String>,
     ) -> ApplicationResult<JobSnapshot> {
+        let mut snapshot = self.snapshot.lock().await;
+        if !snapshot.status.can_transition_to(status) {
+            return Err(ApplicationError::Conflict(format!(
+                "invalid job transition {:?} -> {status:?}",
+                snapshot.status
+            )));
+        }
+        let mut next = snapshot.clone();
         let now = Utc::now();
-        let snapshot = self
-            .update(|snapshot| {
-                if !snapshot.status.can_transition_to(status) {
-                    return Err(ApplicationError::Conflict(format!(
-                        "invalid job transition {:?} -> {status:?}",
-                        snapshot.status
-                    )));
-                }
-                snapshot.status = status;
-                if status == JobStatus::Running && snapshot.started_utc.is_none() {
-                    snapshot.started_utc = Some(now);
-                }
-                if status.is_terminal() {
-                    snapshot.completed_utc = Some(now);
-                    snapshot.current_file.clear();
-                    snapshot.current_file_percent = 0;
-                }
-                if error.is_some() {
-                    snapshot.error = error;
-                }
-                Ok(())
-            })
-            .await?;
+        next.status = status;
+        if status == JobStatus::Running && next.started_utc.is_none() {
+            next.started_utc = Some(now);
+        }
+        if status.is_terminal() {
+            next.completed_utc = Some(now);
+            next.current_file.clear();
+            next.current_file_percent = 0;
+        }
+        if error.is_some() {
+            next.error = error;
+        }
+        self.persist_snapshot(&mut snapshot, next).await?;
         self.publish(JobEvent::StatusChanged { status }).await?;
-        Ok(snapshot)
+        Ok(snapshot.clone())
     }
 
     async fn update(
         &self,
         mutate: impl FnOnce(&mut JobSnapshot) -> ApplicationResult<()>,
     ) -> ApplicationResult<JobSnapshot> {
-        let snapshot = {
-            let mut snapshot = self.snapshot.lock().await;
-            mutate(&mut snapshot)?;
-            snapshot.revision = snapshot.revision.saturating_add(1);
-            snapshot.clone()
-        };
-        self.repository.update(&snapshot).await?;
-        Ok(snapshot)
+        let mut snapshot = self.snapshot.lock().await;
+        let mut next = snapshot.clone();
+        mutate(&mut next)?;
+        self.persist_snapshot(&mut snapshot, next).await?;
+        Ok(snapshot.clone())
+    }
+
+    async fn persist_snapshot(
+        &self,
+        current: &mut JobSnapshot,
+        mut next: JobSnapshot,
+    ) -> ApplicationResult<()> {
+        next.revision = current.revision.saturating_add(1);
+        self.repository.update(&next).await?;
+        *current = next;
+        Ok(())
     }
 
     async fn publish(&self, event: JobEvent) -> ApplicationResult<()> {
-        let snapshot = self.snapshot.lock().await;
+        let mut sequence = self.sequence.lock().await;
         let envelope = JobEventEnvelope {
-            job_id: snapshot.id,
-            correlation_id: snapshot.correlation_id,
-            sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
+            job_id: self.id,
+            correlation_id: self.correlation_id,
+            sequence: *sequence,
             emitted_utc: Utc::now(),
             event,
         };
-        drop(snapshot);
         self.repository.append_event(&envelope).await?;
+        *sequence = sequence.saturating_add(1);
         let _ = self.events.send(envelope);
         Ok(())
     }
@@ -409,6 +436,9 @@ impl LiveJob {
         let result_for_event = completion.result.clone();
         let snapshot = self
             .update(|snapshot| {
+                if snapshot.status == JobStatus::Canceling || self.cancel.is_cancelled() {
+                    return Err(ApplicationError::Canceled);
+                }
                 if !snapshot.status.can_transition_to(JobStatus::Completed) {
                     return Err(ApplicationError::Conflict(format!(
                         "cannot complete job in {:?}",
@@ -684,7 +714,7 @@ fn normalize_resource_path(path: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        PathBuf::from(normalized.to_string_lossy().to_lowercase())
+        PathBuf::from(crate::paths::path_key(&normalized))
     }
     #[cfg(not(windows))]
     {
@@ -848,6 +878,7 @@ mod tests {
             if !supervisor.live.read().await.contains_key(&accepted.id) {
                 let snapshot = supervisor.get(accepted.id).await.unwrap().unwrap();
                 assert_eq!(snapshot.status, JobStatus::Completed);
+                assert_eq!(supervisor.cancel(accepted.id).await.unwrap(), snapshot);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -865,8 +896,16 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        supervisor.cancel(accepted.id).await.unwrap();
+        let (first, second) = tokio::join!(
+            supervisor.cancel(accepted.id),
+            supervisor.cancel(accepted.id),
+        );
+        for response in [first, second] {
+            assert!(matches!(
+                response.unwrap().status,
+                JobStatus::Canceling | JobStatus::Canceled
+            ));
+        }
         for _ in 0..20 {
             let snapshot = supervisor.get(accepted.id).await.unwrap().unwrap();
             if snapshot.status == JobStatus::Canceled {

@@ -3,6 +3,7 @@ import { Fragment, type MouseEvent, type ReactNode, useEffect, useMemo, useRef, 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ChevronUp, Copy, FileCheck, FileVideo, Folder, FolderOpen, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { authorizeBrowsedRoot, cancelScan, clearCurrentScanFiles, FileSystemEntry, getBackendTransport, getCurrentScanFiles, getScanJob, getStatus, getWebSettings, MediaFileRow, saveWebSettings, startScan } from "../api";
+import { folderPathKey as normalizePathForSourceComparison, mediaPathWithinSource as isPathWithinSource } from "../lib/mediaPaths";
 import { SectionHeader } from "../components/SectionHeader";
 import { FileBrowser } from "../components/FileBrowser";
 import { SortableColumnHeader, type SortDirection } from "../components/SortableColumnHeader";
@@ -1064,22 +1065,6 @@ function dashboardSortValue(file: MediaFileRow, key: DashboardSortKey, templateF
   if (key === "subtitles") return file.subtitleSummary || "None";
   if (templateFile?.path === file.path) return "Template";
   return hasTemplateMismatch(file, templateFile, ignoreCodecMismatches, ignoreResolutionMismatches) ? "Warning" : file.status;
-}
-
-function isPathWithinSource(filePath: string, sourcePath: string) {
-  const file = normalizePathForSourceComparison(filePath);
-  const source = normalizePathForSourceComparison(sourcePath);
-  if (!file || !source) return false;
-  if (file === source) return true;
-  if (source === "/") return file.startsWith("/");
-  return file.startsWith(`${source}/`);
-}
-
-function normalizePathForSourceComparison(value: string) {
-  const normalized = value.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
-  if (!normalized) return "";
-  if (normalized.length > 1) return normalized.replace(/\/+$/, "").toLowerCase();
-  return normalized.toLowerCase();
 }
 
 function hasTemplateMismatch(file: MediaFileRow, templateFile: MediaFileRow | null, ignoreCodecMismatches = false, ignoreResolutionMismatches = false) {

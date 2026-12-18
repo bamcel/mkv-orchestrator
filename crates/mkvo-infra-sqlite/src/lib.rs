@@ -39,6 +39,8 @@ pub enum StoreError {
     NumericOverflow,
     #[error("settings revision conflict: expected {expected:?}, actual {actual}")]
     RevisionConflict { expected: Option<u64>, actual: u64 },
+    #[error("mutation journal key is already in use or does not match plan: {0}")]
+    JournalConflict(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -503,6 +505,29 @@ mod tests {
             .expect("remove under");
         assert_eq!(removed, 2);
         assert_eq!(store.cache_count().expect("count"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_subtree_queries_preserve_case_and_literal_backslashes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for path in [
+            "/media/Show/a.mkv",
+            "/media/show/b.mkv",
+            r"/media/Show\c.mkv",
+        ] {
+            store
+                .upsert_media(&CachedMedia {
+                    fingerprint: fingerprint(path, 10),
+                    scanned_at_ms: 1,
+                    payload: json!({}),
+                })
+                .unwrap();
+        }
+        let root = Path::new("/media/Show");
+        assert_eq!(store.list_media_under(root).unwrap().len(), 1);
+        assert_eq!(store.remove_media_under(root).unwrap(), 1);
+        assert_eq!(store.list_media_under(Path::new("/")).unwrap().len(), 2);
     }
 
     #[test]

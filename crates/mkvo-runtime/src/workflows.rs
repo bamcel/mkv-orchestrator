@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Utc};
 use futures::{StreamExt, stream};
+use mkvo_application::paths::path_key;
 use mkvo_application::{
     ApplicationError, FileAccessState, JobSpec, LibraryAuditService, PropertyEditPlanRequest,
     PropertyEditPlanner, RemuxOptions, RemuxPlanRequest, RemuxPlanner, RenamePlanRequest,
     RenamePlanner, RequiredAccess, TextEdit, ToolInvocation, TrackEditIntent,
-
 };
 use mkvo_contracts::{
     JobCompletion, JobKind, JobLogLevel, LibraryAuditResponse, LibraryAuditRow,
@@ -30,11 +30,12 @@ use crate::compat::{
     PropEditPreviewResponse, PropEditTemplateRequest, PropEditTemplateResponse, RenameApplyRequest,
     RenamePreviewRequest, RenamePreviewResponse,
 };
-use crate::runtime::{display_path, parse_provider, provider_name};
+use crate::runtime::{display_path, provider_name};
 use crate::{MkvoRuntime, RuntimeError, RuntimeResult};
 
 mod execution_facade;
 mod execution_support;
+mod font_usage;
 mod planning_facade;
 mod property_edit_workflow;
 mod remux_workflow;
@@ -47,9 +48,9 @@ use execution_support::{
     require_plan_fields, runtime_application_error, validate_idempotent_job,
 };
 use rename_presentation::{
-    file_name, path_key, remux_mode_label, remux_tool_name, same_path, track_kind_label,
+    file_name, remux_mode_label, remux_tool_name, same_path, track_kind_label,
 };
-use rename_presentation::{match_episode_for_file, scope_rows, selected_seasons};
+use rename_presentation::{scope_rows, selected_seasons};
 use response_mappers::{
     mux_preview_response, propedit_preview_response, rename_apply_response, rename_preview_response,
 };
@@ -137,7 +138,7 @@ fn media_from_row(row: &mkvo_contracts::MediaFileRow, fingerprint: FileFingerpri
         })
         .collect();
     MediaFile {
-        path: PathBuf::from(&row.path),
+        path: fingerprint.path.clone(),
         original_file_name: Some(row.file_name.clone()),
         watch_root: None,
         relative_path: None,
@@ -239,6 +240,7 @@ async fn discover_external_subtitles(
                         || suffix.starts_with('-')
                         || suffix.starts_with('_')
                 })
+                && entry.file_type().await.is_ok_and(|kind| kind.is_file())
             {
                 let suffix = candidate_stem
                     .get(stem.len()..)
@@ -275,6 +277,7 @@ async fn discover_external_subtitles(
             }
         }
         if !subtitles.is_empty() {
+            subtitles.sort_by(|left, right| left.path.cmp(&right.path));
             result.insert(file.path.clone(), subtitles);
         }
     }
@@ -301,13 +304,15 @@ fn build_extractions(
                 .filter(|track| track.kind == TrackKind::Subtitle)
                 .filter(|track| {
                     languages.is_empty()
-                        || languages.contains(&"all".to_owned())
+                        || languages.contains("all")
                         || languages
                             .contains(&track.language_or_undetermined().to_ascii_lowercase())
                 })
                 .map(|track| {
                     let language = track.language_or_undetermined();
-                    let label = track.name.as_deref()
+                    let label = track
+                        .name
+                        .as_deref()
                         .map(mkvo_application::sanitize_file_name)
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| track.mkvmerge_id.to_string());
@@ -319,7 +324,10 @@ fn build_extractions(
                         suffix = if duplicate == 1 {
                             format!("{language}.{label}.{}.{extension}", track.mkvmerge_id)
                         } else {
-                            format!("{language}.{label}.{}.{duplicate}.{extension}", track.mkvmerge_id)
+                            format!(
+                                "{language}.{label}.{}.{duplicate}.{extension}",
+                                track.mkvmerge_id
+                            )
                         };
                     }
                     let output = file.path.with_extension(suffix);
@@ -533,16 +541,19 @@ mod tests {
         }
     }
 
-    struct FailingProbe;
+    struct FakeProbe(Arc<FakeFileSystem>);
 
     #[async_trait]
-    impl MediaProbe for FailingProbe {
+    impl MediaProbe for FakeProbe {
         async fn inspect(
             &self,
-            _path: &Path,
+            path: &Path,
             _cancel: CancellationToken,
         ) -> Result<MediaFile, PortError> {
-            Err(PortError::Other("probe not used".to_owned()))
+            let fingerprint = self.0.fingerprint(path).await?;
+            let mut file = media(&path.to_string_lossy());
+            file.fingerprint = fingerprint;
+            Ok(file)
         }
     }
 
@@ -673,7 +684,7 @@ mod tests {
         let executor = Arc::new(FailingExecutor::default());
         let dependencies = RuntimeDependencies {
             catalog: Arc::new(EmptyCatalog),
-            probe: Arc::new(FailingProbe),
+            probe: Arc::new(FakeProbe(file_system.clone())),
             cache: repositories.clone(),
             paths: Arc::new(AllowPaths),
             file_system: file_system.clone(),
@@ -742,8 +753,13 @@ mod tests {
     #[test]
     fn extracted_subtitles_use_safe_names_with_numeric_fallback_and_unique_outputs() {
         let mut file = media("episode.mkv");
-        for (id, name) in [(1, Some("English")), (2, None), (3, Some("  ")),
-            (4, Some("Signs/Songs: English")), (5, Some("English"))] {
+        for (id, name) in [
+            (1, Some("English")),
+            (2, None),
+            (3, Some("  ")),
+            (4, Some("Signs/Songs: English")),
+            (5, Some("English")),
+        ] {
             let mut track = file.tracks[0].clone();
             track.mkvmerge_id = id;
             track.kind = TrackKind::Subtitle;
@@ -754,9 +770,20 @@ mod tests {
         }
         let files = [file];
         let result = build_extractions(&files, "eng", false);
-        let names = result[&files[0].path].iter().map(|track| track.output.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(names, ["episode.eng.English.srt", "episode.eng.2.srt", "episode.eng.3.srt",
-            "episode.eng.Signs-Songs - English.srt", "episode.eng.English.5.srt"]);
+        let names = result[&files[0].path]
+            .iter()
+            .map(|track| track.output.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "episode.eng.English.srt",
+                "episode.eng.2.srt",
+                "episode.eng.3.srt",
+                "episode.eng.Signs-Songs - English.srt",
+                "episode.eng.English.5.srt"
+            ]
+        );
     }
 
     #[test]
@@ -771,8 +798,14 @@ mod tests {
             file.tracks.push(track);
         }
         let files = [file];
-        assert_eq!(build_extractions(&files, "all", false)[&files[0].path].len(), 3);
-        assert_eq!(build_extractions(&files, "eng", false)[&files[0].path].len(), 1);
+        assert_eq!(
+            build_extractions(&files, "all", false)[&files[0].path].len(),
+            3
+        );
+        assert_eq!(
+            build_extractions(&files, "eng", false)[&files[0].path].len(),
+            1
+        );
     }
 
     fn mux_request(plan: Option<&RemuxPlan>) -> MuxPreviewRequest {
@@ -886,7 +919,10 @@ mod tests {
         assert_eq!(edits[0].default, Some(true));
         assert_eq!(edits[0].forced, None);
         request.audio_tracks[0].name_from_channels = Some(true);
-        assert_eq!(build_track_edits(&request)[0].name, TextEdit::FromTrackChannels);
+        assert_eq!(
+            build_track_edits(&request)[0].name,
+            TextEdit::FromTrackChannels
+        );
         request.audio_tracks[0].name_from_channels = None;
         request.audio_tracks[0].name_from_codec_channels = Some(true);
         assert_eq!(
@@ -894,7 +930,10 @@ mod tests {
             TextEdit::FromTrackCodecChannels
         );
         request.audio_tracks[0].name_from_language = Some(true);
-        assert_eq!(build_track_edits(&request)[0].name, TextEdit::FromTrackLanguage);
+        assert_eq!(
+            build_track_edits(&request)[0].name,
+            TextEdit::FromTrackLanguage
+        );
     }
 
     #[test]
@@ -1012,6 +1051,150 @@ mod tests {
             .expect_err("tampered plan");
         assert_eq!(error.code, ApiErrorCode::PlanTampered);
         assert_eq!(fixture.file_system.moves.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn wrong_job_endpoint_does_not_cancel_the_job() {
+        let fixture = fixture();
+        for kind in [JobKind::Scan, JobKind::Remux] {
+            let (started, running) = tokio::sync::oneshot::channel();
+            let accepted = fixture
+                .runtime
+                .jobs()
+                .start(
+                    JobSpec {
+                        kind,
+                        idempotency_key: IdempotencyKey::generate(),
+                        request_fingerprint: "cancel-kind-test".to_owned(),
+                        plan_id: None,
+                        total: 0,
+                        resources: Vec::new(),
+                    },
+                    |context| async move {
+                        let _ = started.send(());
+                        context.cancellation_token().cancelled().await;
+                        Err(ApplicationError::Canceled)
+                    },
+                )
+                .await
+                .expect("start a job");
+            running.await.expect("job is running");
+            let id = accepted.id.to_string();
+            let code = if kind == JobKind::Scan {
+                fixture
+                    .runtime
+                    .cancel_operation_job(&id)
+                    .await
+                    .unwrap_err()
+                    .code
+            } else {
+                fixture.runtime.cancel_scan(&id).await.unwrap_err().code
+            };
+            assert_eq!(code, ApiErrorCode::NotFound);
+            assert_eq!(
+                fixture
+                    .runtime
+                    .jobs()
+                    .get(accepted.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                mkvo_contracts::JobStatus::Running
+            );
+            fixture
+                .runtime
+                .jobs()
+                .cancel(accepted.id)
+                .await
+                .expect("stop the test job");
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_skips_a_changed_file_and_restores_an_unchanged_one() {
+        let fixture = fixture();
+        let mut entries = Vec::new();
+        for (old, new, changed) in [
+            ("/media/first.mkv", "/media/renamed-first.mkv", true),
+            ("/media/second.mkv", "/media/renamed-second.mkv", false),
+        ] {
+            let original = fingerprint(old);
+            let mut renamed = original.clone();
+            renamed.path = PathBuf::from(new);
+            if changed {
+                renamed.size_bytes += 1;
+            }
+            fixture.file_system.add(renamed).await;
+            entries.push(RenameBatchEntry {
+                original_path: PathBuf::from(old),
+                renamed_path: PathBuf::from(new),
+                original_fingerprint: original,
+                renamed_fingerprint: None,
+            });
+        }
+        let batch = RenameBatchRecord {
+            id: RenameBatchId::new(),
+            created_at: Utc::now(),
+            undone_at: None,
+            provider: None,
+            template: "title".to_owned(),
+            entries,
+        };
+        fixture
+            .runtime
+            .dependencies()
+            .rename_history
+            .add(&batch)
+            .await
+            .unwrap();
+        let id = batch.id.to_string();
+        let preview = fixture
+            .runtime
+            .preview_rename_batch_undo(&id)
+            .await
+            .unwrap();
+        assert_eq!((preview.restorable, preview.skipped), (1, 1));
+        assert!(preview.lines[0].contains("has changed"));
+        let applied = fixture.runtime.undo_rename_batch(&id).await.unwrap();
+        assert_eq!((applied.renamed, applied.skipped), (1, 1));
+        assert!(
+            fixture
+                .file_system
+                .exists(&batch.entries[0].renamed_path)
+                .await
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .file_system
+                .exists(&batch.entries[1].original_path)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn remux_uses_track_filters_without_a_current_scan() {
+        let fixture = fixture();
+        let mut plan = remux_plan("/media/movie.mp4", IdempotencyKey::generate());
+        let item = &mut plan.payload.items[0];
+        item.selected_track_ids.clear();
+        fixture
+            .file_system
+            .add(item.source_fingerprint.clone())
+            .await;
+        let invocation = fixture
+            .runtime
+            .remux_invocation(item, &plan.context.attributes, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            invocation
+                .arguments
+                .iter()
+                .any(|argument| argument == "--no-video")
+        );
     }
 
     #[tokio::test]

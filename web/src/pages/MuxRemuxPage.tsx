@@ -6,6 +6,7 @@ import { RefreshCw } from "lucide-react";
 import {
   buildMuxPreview,
   cancelOperationJob,
+  getAttachmentFontUsage,
   getCurrentScanFiles,
   getWebSettings,
   MuxPreviewRequest,
@@ -18,6 +19,7 @@ import { PreviewSummaryModal } from "../components/PreviewSummaryModal";
 import { SectionHeader } from "../components/SectionHeader";
 import { SortableColumnHeader, type SortDirection } from "../components/SortableColumnHeader";
 import { useMediaLibrary } from "../state/MediaLibraryContext";
+import { mediaPathKey as normalizePath } from "../lib/mediaPaths";
 import { useOperationJob } from "../state/OperationJobContext";
 
 type FileSortKey = "file" | "reader" | "codec" | "resolution" | "audio" | "subtitles" | "status";
@@ -25,6 +27,10 @@ type FileSortKey = "file" | "reader" | "codec" | "resolution" | "audio" | "subti
 export type MuxWorkflow = "remove" | "subtitles" | "convert";
 
 export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }) {
+  return <MuxRemuxWorkflowPage key={workflow} workflow={workflow} />;
+}
+
+function MuxRemuxWorkflowPage({ workflow }: { workflow: MuxWorkflow }) {
   const { files, selectedPaths, setSelectedPaths, toggleSelectedPath, templateFilePath, syncFromBackend, isWorkingView } = useMediaLibrary();
   const operation = useOperationJob();
   const currentScan = useQuery({ queryKey: ["current-scan-files"], queryFn: getCurrentScanFiles });
@@ -129,6 +135,13 @@ export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }
     () => files.find((file) => file.path === selectedDetailPath) ?? files[0] ?? null,
     [files, selectedDetailPath]
   );
+  const fontUsage = useQuery({
+    queryKey: ["attachment-font-usage", selectedDetailFile?.path, selectedDetailFile?.attachments, selectedDetailFile?.tracks],
+    enabled: detailTab === "attachments" && !!selectedDetailFile?.attachments?.length,
+    staleTime: 300_000,
+    retry: false,
+    queryFn: () => getAttachmentFontUsage(selectedDetailFile!.path)
+  });
   const templateFile = useMemo(
     () => files.find((file) => normalizePath(file.path) === normalizePath(templateFilePath)) ?? files[0] ?? null,
     [files, templateFilePath]
@@ -182,6 +195,7 @@ export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }
   }, [runningJob?.status, runningJob?.completed, runningJob?.currentFile, runningJob?.currentFilePercent]);
 
   function buildRequest(): MuxPreviewRequest {
+    const isExtracting = workflow === "subtitles" && subtitleTab === "extract" && extractSubtitles;
     return {
       subtitleSourceFont: "",
       files,
@@ -194,7 +208,7 @@ export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }
       removeTrackIdsText: trackIds,
       preserveChapters,
       preserveAttachments,
-      preserveOriginal: !convertMp4 && !extractSubtitles && preserveOriginal,
+      preserveOriginal: !convertMp4 && !isExtracting && preserveOriginal,
       remuxOutputSuffix,
       reorderTracks: false,
       reorderTemplatePath: "",
@@ -209,13 +223,13 @@ export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }
       subtitleFontFileName: "",
       subtitleFontDataBase64: "",
       subtitleTimingOffsetMs: 0,
-      muxMatchingExternalSubtitles: muxExternal,
+      muxMatchingExternalSubtitles: workflow === "subtitles" && subtitleTab === "mux" && muxExternal,
       manualSubtitleSelections: [],
       externalSubtitleLanguage: externalLanguage,
       externalSubtitleFormats: externalFormats,
       preserveExternalSubtitleFiles: preserveSidecars,
       skipMuxIfSubtitleAlreadyExists: skipExistingSubtitle,
-      extractSubtitles,
+      extractSubtitles: isExtracting,
       extractSubtitleLanguages: extractLanguages,
       extractOverwriteExistingFiles: extractOverwrite,
       convertMp4ToMkv: convertMp4,
@@ -496,7 +510,10 @@ export function MuxRemuxPage({ workflow = "remove" }: { workflow?: MuxWorkflow }
                         <td className="truncate border-b border-border px-3 py-2" title={attachment.fileName}>{attachment.fileName || "-"}</td>
                         <td className="truncate border-b border-border px-3 py-2" title={attachment.contentType}>{attachment.contentType || "-"}</td>
                         <td className="border-b border-border px-3 py-2">{formatBytes(attachment.sizeBytes)}</td>
-                        <td className="truncate border-b border-border px-3 py-2" title={attachment.description}>{attachment.description || "-"}</td>
+                        <td className="whitespace-normal border-b border-border px-3 py-2">
+                          {[attachment.description, fontUsage.data?.[attachment.id]].filter(Boolean).join(" · ") ||
+                            (fontUsage.isFetching ? "Checking subtitle font references…" : fontUsage.isError ? "Font usage unavailable" : "-")}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -640,10 +657,6 @@ function OutputOptions({ preserveOriginal, setPreserveOriginal, suffix, setSuffi
       )}
     </div>
   );
-}
-
-function normalizePath(path: string) {
-  return path.replace(/\\/g, "/").toLowerCase();
 }
 
 function sortOperationFiles(files: ReturnType<typeof useMediaLibrary>["files"], key: FileSortKey, direction: SortDirection, templateFile: ReturnType<typeof useMediaLibrary>["files"][number] | null) {

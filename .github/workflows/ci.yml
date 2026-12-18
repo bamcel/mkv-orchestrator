@@ -155,9 +155,14 @@ jobs:
           echo "container never became healthy"
           docker logs mkvo-ci
           exit 1
+      - name: Sign in to the container
+        run: |
+          curl -fsS -c mkvo-ci.cookies -X POST http://127.0.0.1:8886/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"mkvo-ci","password":"mkvo-ci-password"}'
       - name: Every external tool resolves inside the container
         run: |
-          curl -fsS -u mkvo-ci:mkvo-ci-password http://127.0.0.1:8886/api/status > status.json
+          curl -fsS -b mkvo-ci.cookies http://127.0.0.1:8886/api/status > status.json
           python3 - <<'PY'
           import json, sys
           tools = json.load(open("status.json"))["tools"]
@@ -168,11 +173,11 @@ jobs:
           PY
       - name: A scan of mounted media returns real tracks
         run: |
-          job=$(curl -fsS -u mkvo-ci:mkvo-ci-password -X POST http://127.0.0.1:8886/api/scans \
+          job=$(curl -fsS -b mkvo-ci.cookies -X POST http://127.0.0.1:8886/api/scans \
             -H 'Content-Type: application/json' \
-            -d '{"roots":["/media"],"recursive":true}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+            -d '{"sources":["/media"],"forceRefresh":true}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
           for _ in $(seq 1 30); do
-            curl -fsS -u mkvo-ci:mkvo-ci-password "http://127.0.0.1:8886/api/scans/$job" > scan.json
+            curl -fsS -b mkvo-ci.cookies "http://127.0.0.1:8886/api/scans/$job" > scan.json
             status=$(python3 -c 'import json; print(json.load(open("scan.json"))["status"])')
             case "$status" in Completed|Failed|Canceled) break ;; esac
             sleep 2

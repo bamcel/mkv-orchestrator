@@ -186,6 +186,8 @@ Provider setup links are shown inside the app under Settings.
 8. Review the Rename Preview table and Preview Summary.
 9. Click **Apply** only when the preview is correct.
 
+When a filename cannot be matched to an episode, MKVO pairs it in natural file order with an unused episode from the selected series and season scope. It uses air-date order when the remaining episodes all have dates and season and episode number otherwise. Review entries marked **Database order** before applying.
+
 Rename batches are recorded locally. Use **Undo Batch** in Rename Options to review recent rename jobs and restore files when possible.
 
 ## Subtitle Mux Filename Format

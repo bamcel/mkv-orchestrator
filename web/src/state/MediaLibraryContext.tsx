@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { CurrentScanResponse, getCurrentScanFiles, MediaFileRow, setFileSelection } from "../api";
+import { mediaPathKey as pathKey, mediaPathWithinSource as isPathWithinSource } from "../lib/mediaPaths";
 
 type MediaLibraryContextValue = {
   files: MediaFileRow[];
@@ -42,61 +43,52 @@ type MediaLibraryContextValue = {
 const MediaLibraryContext = createContext<MediaLibraryContextValue | null>(null);
 const storageKey = "mkvo.web.scannedFiles";
 const templateStorageKey = "mkvo.web.templateFilePath";
+const removedPathsStorageKey = "mkvo.web.removedPaths";
 // Selection outlives the tab: it is a deliberate user action, and losing it
 // after a restart means re-picking files across a large library.
 const selectionStorageKey = "mkvo.web.selectedPaths";
 
-function readStored<T>(storage: Storage, key: string, fallback: T): T {
+function readStoredList<T>(storage: "localStorage" | "sessionStorage", key: string): T[] {
   try {
-    const value = storage.getItem(key);
-    return value ? (JSON.parse(value) as T) : fallback;
+    const value: unknown = JSON.parse(window[storage].getItem(key) ?? "null");
+    return Array.isArray(value) ? value : [];
   } catch {
-    return fallback;
+    return [];
   }
 }
 
-function write(storage: Storage, key: string, value: unknown): void {
+function write(storage: "localStorage" | "sessionStorage", key: string, value: unknown): void {
   try {
-    storage.setItem(key, JSON.stringify(value));
+    window[storage].setItem(key, JSON.stringify(value));
   } catch {
     // Storage is a convenience cache; every workflow still works without it.
   }
 }
 
-function pathKey(path: string): string {
-  return path.replace(/\\/g, "/").toLowerCase();
-}
-
-function isPathWithinSource(filePath: string, sourcePath: string): boolean {
-  const file = pathKey(filePath).replace(/\/+$/, "");
-  const source = pathKey(sourcePath).replace(/\/+$/, "");
-  return Boolean(file && source && (file === source || file.startsWith(`${source}/`)));
-}
-
-/**
- * Send the selection to the backend, which owns it.
- *
- * A rejected push is logged rather than surfaced: the backend rejects paths it
- * does not know about, and the next `getCurrentScanFiles` hydrates the UI back
- * to the authoritative answer anyway.
- */
 export function MediaLibraryProvider({ children }: { children: ReactNode }) {
   const [files, setFilesState] = useState<MediaFileRow[]>(() =>
-    readStored<MediaFileRow[]>(sessionStorage, storageKey, [])
+    readStoredList<MediaFileRow>("sessionStorage", storageKey)
   );
   const [selectedPaths, setSelectedPathsState] = useState<string[]>(() =>
-    readStored<string[]>(localStorage, selectionStorageKey, [])
+    readStoredList<string>("localStorage", selectionStorageKey)
   );
+  const selectedPathsRef = useRef(selectedPaths);
+  const replaceSelection = useCallback((paths: string[]) => {
+    selectedPathsRef.current = paths;
+    setSelectedPathsState(paths);
+  }, []);
   // What the adopted set was stamped with, so a repeat of the same answer does
   // not keep replacing local state on every refetch.
   // This is synchronization bookkeeping, not render state. Keeping it in a
   // ref also lets syncFromBackend remain stable: Dashboard depends on that
   // callback, and recreating it whenever files changed caused the cached empty
   // scan response to overwrite a newly completed scan after Clear UI Cache.
-  const removedPaths = useRef(new Set(readStored<string[]>(sessionStorage, "mkvo.web.removedPaths", [])));
+  const removedPaths = useRef(new Set(readStoredList<string>("sessionStorage", removedPathsStorageKey)));
   const adoptedUpdatedUtc = useRef<string | null>(null);
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const selectionPush = useRef<Promise<void>>(Promise.resolve());
+  const selectionRevision = useRef(0);
+  const selectionPending = useRef(false);
   const workingViewPaths = useRef<Set<string> | null>(null);
   const [isWorkingView, setIsWorkingView] = useState(false);
   const [templateFilePath, setTemplateFilePath] = useState(() => {
@@ -107,8 +99,8 @@ export function MediaLibraryProvider({ children }: { children: ReactNode }) {
     }
   });
 
-  useEffect(() => write(sessionStorage, storageKey, files), [files]);
-  useEffect(() => write(localStorage, selectionStorageKey, selectedPaths), [selectedPaths]);
+  useEffect(() => write("sessionStorage", storageKey, files), [files]);
+  useEffect(() => write("localStorage", selectionStorageKey, selectedPaths), [selectedPaths]);
 
   useEffect(() => {
     try {
@@ -119,25 +111,33 @@ export function MediaLibraryProvider({ children }: { children: ReactNode }) {
   }, [templateFilePath]);
 
   const pushSelection = useCallback((paths: string[]): void => {
+    const revision = ++selectionRevision.current;
+    selectionPending.current = true;
+    replaceSelection(paths);
     selectionPush.current = selectionPush.current
       .catch(() => undefined)
       .then(async () => {
+        if (revision !== selectionRevision.current) return;
         try {
           const response = await setFileSelection(paths);
-          setSelectedPathsState(response.selectedPaths);
+          if (revision !== selectionRevision.current) return;
+          replaceSelection(response.selectedPaths);
           setSelectionError(null);
         } catch (error) {
+          if (revision !== selectionRevision.current) return;
           const message = error instanceof Error ? error.message : "The selection could not be saved.";
           setSelectionError(message);
           try {
             const authoritative = await getCurrentScanFiles();
-            setSelectedPathsState(authoritative.selectedPaths);
+            if (revision === selectionRevision.current) replaceSelection(authoritative.selectedPaths);
           } catch {
             // Keep the visible error; the next successful refresh reconciles it.
           }
+        } finally {
+          if (revision === selectionRevision.current) selectionPending.current = false;
         }
       });
-  }, []);
+  }, [replaceSelection]);
 
   const syncFromBackend = useCallback((scan: CurrentScanResponse, sourcePaths?: string[]) => {
     if (scan.updatedUtc && adoptedUpdatedUtc.current && scan.updatedUtc <= adoptedUpdatedUtc.current) {
@@ -154,42 +154,46 @@ export function MediaLibraryProvider({ children }: { children: ReactNode }) {
       ? visibleFiles.filter((file) => viewPaths.has(pathKey(file.path)))
       : visibleFiles;
     setFilesState(nextFiles);
-    if (viewPaths || sourcePaths?.length || removedPaths.current.size) {
-      const available = new Set(nextFiles.map((file) => pathKey(file.path)));
-      setSelectedPathsState(scan.selectedPaths.filter((path) => available.has(pathKey(path))));
-    } else {
-      setSelectedPathsState(scan.selectedPaths);
+    if (!selectionPending.current) {
+      if (viewPaths || sourcePaths?.length || removedPaths.current.size) {
+        const available = new Set(nextFiles.map((file) => pathKey(file.path)));
+        replaceSelection(scan.selectedPaths.filter((path) => available.has(pathKey(path))));
+      } else {
+        replaceSelection(scan.selectedPaths);
+      }
     }
     setTemplateFilePath((current) => {
       if (nextFiles.length === 0) return "";
       return current && nextFiles.some((file) => pathKey(file.path) === pathKey(current)) ? current : nextFiles[0].path;
     });
-  }, []);
+  }, [replaceSelection]);
 
   const clearLibraryCache = useCallback(() => {
     removedPaths.current.clear();
-    sessionStorage.removeItem("mkvo.web.removedPaths");
     workingViewPaths.current = null;
     setIsWorkingView(false);
     adoptedUpdatedUtc.current = null;
     setFilesState([]);
-    setSelectedPathsState([]);
+    selectionRevision.current++;
+    selectionPending.current = false;
+    replaceSelection([]);
     setTemplateFilePath("");
     setSelectionError(null);
     try {
+      sessionStorage.removeItem(removedPathsStorageKey);
       sessionStorage.removeItem(storageKey);
       sessionStorage.removeItem(templateStorageKey);
       localStorage.removeItem(selectionStorageKey);
     } catch {
       // State is already cleared; storage is only a persistence cache.
     }
-  }, []);
+  }, [replaceSelection]);
 
   const value = useMemo<MediaLibraryContextValue>(() => ({
     files,
     removeFilesFromView: (paths) => {
       for (const path of paths) removedPaths.current.add(pathKey(path));
-      write(sessionStorage, "mkvo.web.removedPaths", [...removedPaths.current]);
+      write("sessionStorage", removedPathsStorageKey, [...removedPaths.current]);
       setFilesState((current) => current.filter((file) => !removedPaths.current.has(pathKey(file.path))));
     },
     setFiles: (nextFiles) => {
@@ -198,7 +202,7 @@ export function MediaLibraryProvider({ children }: { children: ReactNode }) {
       workingViewPaths.current = null;
       setIsWorkingView(false);
       for (const file of nextFiles) removedPaths.current.delete(pathKey(file.path));
-      write(sessionStorage, "mkvo.web.removedPaths", [...removedPaths.current]);
+      write("sessionStorage", removedPathsStorageKey, [...removedPaths.current]);
       setFilesState(nextFiles);
       setTemplateFilePath((current) => {
         if (nextFiles.length === 0) return "";
@@ -212,49 +216,43 @@ export function MediaLibraryProvider({ children }: { children: ReactNode }) {
       // not a reason to forget a selection that will be restored with it.
       if (nextFiles.length > 0) {
         const available = new Set(nextFiles.map((file) => pathKey(file.path)));
-        setSelectedPathsState((current) =>
-          current.filter((path) => available.has(pathKey(path)))
-        );
+        replaceSelection(selectedPathsRef.current.filter((path) => available.has(pathKey(path))));
       }
     },
     setWorkingView: (nextFiles, nextSelectedPaths, nextTemplatePath) => {
       workingViewPaths.current = new Set(nextFiles.map((file) => pathKey(file.path)));
       setIsWorkingView(true);
       setFilesState(nextFiles);
-      setSelectedPathsState(nextSelectedPaths);
       setTemplateFilePath(nextTemplatePath || nextFiles[0]?.path || "");
       pushSelection(nextSelectedPaths);
     },
     isWorkingView,
     selectedPaths,
     selectionError,
-    setSelectedPaths: (paths) => {
-      setSelectedPathsState(paths);
-      pushSelection(paths);
-    },
+    setSelectedPaths: pushSelection,
     toggleSelectedPath: (path) => {
-      setSelectedPathsState((current) => {
-        const next = current.some((selected) => pathKey(selected) === pathKey(path))
-          ? current.filter((selected) => pathKey(selected) !== pathKey(path))
-          : [...current, path];
-        pushSelection(next);
-        return next;
-      });
+      const current = selectedPathsRef.current;
+      const key = pathKey(path);
+      const next = current.some((selected) => pathKey(selected) === key)
+        ? current.filter((selected) => pathKey(selected) !== key)
+        : [...current, path];
+      pushSelection(next);
     },
-    hydrateSelection: (paths) => setSelectedPathsState(paths),
+    hydrateSelection: replaceSelection,
     syncFromBackend,
     templateFilePath,
     setTemplateFilePath,
     clearLibraryCache,
     updateFilesAfterRename: (renames) => {
+      const byOldPath = new Map(renames.map((rename) => [pathKey(rename.oldPath), rename]));
       if (workingViewPaths.current) {
         workingViewPaths.current = new Set([...workingViewPaths.current].map((path) => {
-          const rename = renames.find((item) => pathKey(item.oldPath) === path);
+          const rename = byOldPath.get(path);
           return rename ? pathKey(rename.newPath) : path;
         }));
       }
       setFilesState((current) => current.map((file) => {
-        const rename = renames.find((item) => pathKey(item.oldPath) === pathKey(file.path));
+        const rename = byOldPath.get(pathKey(file.path));
         if (!rename) return file;
 
         return {
@@ -266,16 +264,13 @@ export function MediaLibraryProvider({ children }: { children: ReactNode }) {
       }));
       // A renamed file is still the file the user picked, so the selection
       // follows it to its new path instead of being dropped.
-      setSelectedPathsState((current) => current.map((path) => {
-        const rename = renames.find((item) => pathKey(item.oldPath) === pathKey(path));
-        return rename ? rename.newPath : path;
-      }));
+      replaceSelection(selectedPathsRef.current.map((path) => byOldPath.get(pathKey(path))?.newPath ?? path));
       setTemplateFilePath((current) => {
-        const rename = renames.find((item) => pathKey(item.oldPath) === pathKey(current));
+        const rename = byOldPath.get(pathKey(current));
         return rename ? rename.newPath : current;
       });
     }
-  }), [files, selectedPaths, selectionError, templateFilePath, isWorkingView, pushSelection, syncFromBackend, clearLibraryCache]);
+  }), [files, selectedPaths, selectionError, templateFilePath, isWorkingView, pushSelection, replaceSelection, syncFromBackend, clearLibraryCache]);
 
   return (
     <MediaLibraryContext.Provider value={value}>

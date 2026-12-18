@@ -45,11 +45,11 @@ pub enum SnapshotError {
 pub fn snapshot_roots(roots: &[PathBuf], media_only: bool) -> Result<Snapshot, SnapshotError> {
     let mut snapshot = Snapshot::new();
     for root in roots {
-        for entry in WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in WalkDir::new(root).follow_links(false) {
+            let entry = entry.map_err(|source| SnapshotError::Metadata {
+                path: source.path().unwrap_or(root).to_path_buf(),
+                source: source.into(),
+            })?;
             if !entry.file_type().is_file()
                 || (media_only && !is_supported_media_path(entry.path()))
             {
@@ -102,6 +102,22 @@ pub fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> Vec<ReconcileChang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unavailable_root_is_not_reported_as_an_empty_snapshot() {
+        let missing = std::env::temp_dir().join(format!(
+            "mkvo-missing-watch-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(matches!(
+            snapshot_roots(std::slice::from_ref(&missing), true),
+            Err(SnapshotError::Metadata { path, .. }) if path == missing
+        ));
+    }
 
     #[test]
     fn diff_is_deterministic() {

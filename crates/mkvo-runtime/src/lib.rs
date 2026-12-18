@@ -12,6 +12,8 @@ pub use composition::{
     RuntimeConfig, RuntimeDependencies,
 };
 pub use error::{RuntimeError, RuntimeResult};
+pub use mkvo_application::AllTrackEditIntent;
+pub use mkvo_domain::TrackKind;
 pub use runtime::{
     LegacyMigrationReport, LegacyMigrationStatus, LogExport, MkvoRuntime, RecentJobsResponse,
     RecoveryDisposition, StartupRecoveryItem, StartupRecoveryReport,
